@@ -434,8 +434,9 @@
   // ---------- Note pool connection (?pool=1, same-origin postMessage) ----------
   // Narrow allowlist: only deposit(uint256,bytes32) and withdraw(...) on the QSCNotePool contract.
   const POOL = 'Q9c4aB04A060A56c3CE874f79422c0305dDd139Bc674eeE6ba459E5b04D7C64D061193cb1374435bb61457987531dC801E87612b1D5f3564eefC3523519f0FbD4';
+  const POOL_V2 = 'Q49bc362E00302D8834631B138cD9941Ac419e888D8388A62f5384F88B5C349B2862D428E2c9b584adA3d784bCd560f16905006421361d1724891Ac39DD47E7BC';
   const POOL_DENOMS = [1n, 10n, 100n, 1000n].map((n) => n * 10n ** 18n);
-  function describePoolCall(data, value) {
+  function describePoolCall(data, value, isV2) {
     const d = String(data || '0x').toLowerCase();
     if (!/^0x[0-9a-f]*$/.test(d)) throw new Error('Bad call data');
     const sel = d.slice(2, 10);
@@ -448,7 +449,7 @@
       if (value !== POOL_DENOMS[Number(p)]) throw new Error('Deposit amount must be exactly ' + fmtQsc(POOL_DENOMS[Number(p)]) + ' QSC');
       const c = word(1);
       if (!/^0{64}$/.test(c.slice(64)) || /^0{64}$/.test(c.slice(0, 64))) throw new Error('Bad commitment');
-      return { kind: 'deposit', rows: [['Action', 'Deposit into the post-quantum note pool'], ['Contract', 'QSC Note Pool (unaudited)'], ['Amount', fmtQsc(value) + ' QSC'], ['Pool', fmtQsc(POOL_DENOMS[Number(p)]) + ' QSC denomination'], ['Note commitment', '0x' + c.slice(0, 64)]] };
+      return { kind: 'deposit', rows: [['Action', isV2 ? 'Deposit into Note Pool v2 (private ZK)' : 'Deposit into Note Pool v1 (legacy, non-private)'], ['Contract', isV2 ? 'QSC Note Pool v2 (unaudited, FRI-STARK)' : 'QSC Note Pool v1 (unaudited)'], ['Amount', fmtQsc(value) + ' QSC'], ['Pool', fmtQsc(POOL_DENOMS[Number(p)]) + ' QSC denomination'], ['Note commitment', '0x' + c.slice(0, 64)]] };
     }
     if (sel === '81fce8fd') {
       if (words !== 26) throw new Error('Bad withdrawal call');
@@ -471,12 +472,17 @@
     const id = String(m.id || '');
     const reply = (o) => window.parent.postMessage(Object.assign({ qscWallet: 1, id }, o), location.origin);
     try {
-      if (String(m.to).toLowerCase() !== POOL.toLowerCase()) throw new Error('Only QSC Note Pool transactions can be requested by the note pool page.');
+      const toLow = String(m.to || '').toLowerCase();
+      const isV2 = toLow === POOL_V2.toLowerCase();
+      const isV1 = toLow === POOL.toLowerCase();
+      if (!isV1 && !isV2) throw new Error('Only QSC Note Pool (v1 or v2) transactions can be requested by the note pool page.');
+      const targetPool = isV2 ? POOL_V2 : POOL;
       const value = BigInt(m.value || '0');
       if (value < 0n) throw new Error('Bad value');
-      const info = describePoolCall(m.data, value);
+      const info = describePoolCall(m.data, value, isV2);
+      if (isV2 && info.kind !== 'deposit') throw new Error('Note Pool v2 withdrawals are submitted privately through the relayer, not from your wallet.');
       if (pendingReq) rejectPending('Replaced by a newer request');
-      pendingReq = { id, reply, pool: info, value, data: m.data, to: POOL };
+      pendingReq = { id, reply, pool: info, value, data: m.data, to: targetPool, isV2 };
       if (!seed) { render(); return; }
       await promptPoolReq();
     } catch (e) { reply({ type: 'error', error: e.message }); pendingReq = null; }
@@ -485,7 +491,7 @@
     const req = pendingReq;
     if (!req || !req.pool) return;
     try {
-      const tx = await prepareTx({ to: POOL, value: req.value, data: req.data, gasHint: 60000 });
+      const tx = await prepareTx({ to: req.to, value: req.value, data: req.data, gasHint: req.isV2 ? 1400000 : 60000 });
       const rows = req.pool.rows.concat([['From', address], ['Max network fee', fmtQsc(tx.maxFee) + ' QSC'], ['Network', 'QSC Mainnet · chain 7217']]);
       const warn = req.pool.kind === 'deposit'
         ? 'The note pool page asked your wallet to sign this deposit. Approve only if you started it and saved the note backup: without the note secrets the deposit cannot be withdrawn.'

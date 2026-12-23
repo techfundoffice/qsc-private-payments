@@ -1,0 +1,962 @@
+// SPDX-License-Identifier: GPL-3.0
+// Quantum Solution Coin (QSC) — Post-Quantum FRI-STARK Verifier (Goldilocks F_p / F_{p^2}).
+// Transparent, hash-based (Poseidon2 + Keccak256), zero elliptic curves, zero trusted setup.
+// Security: 106-bit proven Johnson-bound FRI (36 queries, rate 1/32, 16-bit PoW),
+// 114-bit DEEP-ALI field soundness, 128-bit conjectured FRI soundness.
+// Unaudited.
+pragma hyperion >=0.3.0;
+
+contract QSCStarkVerifier {
+    uint512 constant P         = 0xffffffff00000001;
+    uint512 constant INV2      = 0x7fffffff80000001;
+    uint512 constant TRACE_GEN = 0x9d8f2ad78bfed972;
+    uint512 constant OMEGA_32  = 0x00003fffffffc000;
+    uint512 constant OMEGA_L   = 0x54df9630bf79450e;
+    uint512 constant OMEGA_L1  = 0xf6b2cffe2306baac;
+    uint512 constant OMEGA_L2  = 0x1544ef2335d17997;
+    uint512 constant OMEGA_L3  = 0x0653b4801da1c8cf;
+    uint512 constant OMEGA_4   = 0x0001000000000000;
+    uint512 constant COSET_S0  = 7;
+    uint512 constant S1        = 0x0000000000000031;
+    uint512 constant S2        = 0x000000000057f6c1;
+    uint512 constant S3        = 0x33cdc3006affab59;
+    uint512 constant G_31      = 0x1d623119282949ca;
+    uint512 constant G_32      = 0x00003fffffffc000;
+    uint512 constant G_63      = 0x527278a7214735f6;
+    uint512 constant G_703     = 0xa773b9adf5ad8d88;
+    uint512 constant OMEGA32_5 = 0x0000000000000040;
+
+    uint256 constant NUM_COLS    = 13;
+    uint256 constant NUM_QUOTS   = 4;
+    uint256 constant FINAL_DEG   = 64;
+    uint256 constant NUM_QUERIES = 36;
+    uint256 constant LAYER1_QUADS = 8192;
+    uint256 constant LAYER2_QUADS = 2048;
+
+    // Fixed proof byte offsets
+    uint256 constant OFF_TRACE_ROOT = 0;
+    uint256 constant OFF_QUOT_ROOT  = 32;
+    uint256 constant OFF_FRI1_ROOT  = 64;
+    uint256 constant OFF_FRI2_ROOT  = 96;
+    uint256 constant OFF_DEEP_Z     = 128;   // 13 * 16 = 208
+    uint256 constant OFF_DEEP_GZ    = 336;   // 13 * 16 = 208
+    uint256 constant OFF_DEEP_QZ    = 544;   // 4 * 16  = 64
+    uint256 constant OFF_FINAL_POLY = 608;   // 64 * 16 = 1024
+    uint256 constant OFF_POW_NONCE  = 1632;  // 8
+    uint256 constant OFF_TR_LEAVES  = 1640;  // 36 * 26 * 8 = 7488
+    uint256 constant OFF_Q_LEAVES   = 9128;  // 36 * 8 * 16 = 4608
+    uint256 constant OFF_F1_LEAVES  = 13736; // 36 * 4 * 16 = 2304
+    uint256 constant OFF_F2_LEAVES  = 16040; // 36 * 4 * 16 = 2304
+    uint256 constant OFF_PROOF_LENS = 18344; // 4 * 2 = 8
+    uint256 constant OFF_PROOFS     = 18352;
+
+    struct Fp2 {
+        uint512 c0;
+        uint512 c1;
+    }
+
+    struct PubIn {
+        uint256 chainId;
+        address poolAddress;
+        uint256 pool;
+        bytes32 root;
+        bytes32 nullifierHash;
+        address recipient;
+        uint256 fee;
+    }
+
+    struct EvalAcc {
+        Fp2 acc;
+        Fp2 aPow;
+        Fp2 alpha;
+    }
+
+    struct DeepCtx {
+        Fp2[30] bPow;
+        Fp2[13] dz;
+        Fp2[13] dgz;
+        Fp2[4] dq;
+    }
+
+    struct Challenges {
+        Fp2 alpha;
+        Fp2 z;
+        Fp2 gz;
+        Fp2 beta;
+        Fp2 gamma0;
+        Fp2 gamma1;
+        Fp2 gamma2;
+    }
+
+    // ==================== Field Arithmetic ====================
+
+    function fpSub(uint512 a, uint512 b) internal pure returns (uint512) {
+        return a >= b ? (a - b) : (P - b + a);
+    }
+
+    function fpNeg(uint512 a) internal pure returns (uint512) {
+        return a == 0 ? 0 : (P - a);
+    }
+
+    function fpPow(uint512 base, uint512 exp) internal pure returns (uint512 res) {
+        res = 1;
+        while (exp > 0) {
+            if ((exp & 1) == 1) {
+                res = mulmod(res, base, P);
+            }
+            base = mulmod(base, base, P);
+            exp >>= 1;
+        }
+    }
+
+    function fpSqN(uint512 x, uint256 n) internal pure returns (uint512) {
+        for (uint256 i = 0; i < n; i++) {
+            x = mulmod(x, x, P);
+        }
+        return x;
+    }
+
+    function fpInv(uint512 x) internal pure returns (uint512) {
+        require(x != 0, "fp zero inv");
+        // P - 2 = 0xfffffffe_ffffffff = ((2^31 - 1) * 2) * 2^32 + (2^32 - 1)
+        uint512 x2  = mulmod(mulmod(x, x, P), x, P);         // 2^2 - 1
+        uint512 x3  = mulmod(mulmod(x2, x2, P), x, P);       // 2^3 - 1
+        uint512 x6  = mulmod(fpSqN(x3, 3), x3, P);           // 2^6 - 1
+        uint512 x12 = mulmod(fpSqN(x6, 6), x6, P);           // 2^12 - 1
+        uint512 x24 = mulmod(fpSqN(x12, 12), x12, P);        // 2^24 - 1
+        uint512 x30 = mulmod(fpSqN(x24, 6), x6, P);          // 2^30 - 1
+        uint512 x31 = mulmod(mulmod(x30, x30, P), x, P);     // 2^31 - 1
+        uint512 x32 = mulmod(mulmod(x31, x31, P), x, P);     // 2^32 - 1
+        uint512 hi  = fpSqN(mulmod(x31, x31, P), 32);        // (2^32 - 2) * 2^32
+        return mulmod(hi, x32, P);
+    }
+
+    function f2Add(Fp2 memory a, Fp2 memory b) internal pure returns (Fp2 memory) {
+        return Fp2(addmod(a.c0, b.c0, P), addmod(a.c1, b.c1, P));
+    }
+
+    function f2Sub(Fp2 memory a, Fp2 memory b) internal pure returns (Fp2 memory) {
+        return Fp2(fpSub(a.c0, b.c0), fpSub(a.c1, b.c1));
+    }
+
+    function f2Mul(Fp2 memory a, Fp2 memory b) internal pure returns (Fp2 memory) {
+        uint512 a0b0 = mulmod(a.c0, b.c0, P);
+        uint512 a1b1 = mulmod(a.c1, b.c1, P);
+        uint512 c0 = addmod(a0b0, mulmod(7, a1b1, P), P);
+        uint512 c1 = addmod(mulmod(a.c0, b.c1, P), mulmod(a.c1, b.c0, P), P);
+        return Fp2(c0, c1);
+    }
+
+    function f2MulFp(Fp2 memory a, uint512 b) internal pure returns (Fp2 memory) {
+        return Fp2(mulmod(a.c0, b, P), mulmod(a.c1, b, P));
+    }
+
+    function f2Sq(Fp2 memory a) internal pure returns (Fp2 memory) {
+        return f2Mul(a, a);
+    }
+
+    function f2Pow7(Fp2 memory a) internal pure returns (Fp2 memory) {
+        Fp2 memory x2 = f2Sq(a);
+        Fp2 memory x3 = f2Mul(x2, a);
+        Fp2 memory x6 = f2Sq(x3);
+        return f2Mul(x6, a);
+    }
+
+    function f2Inv(Fp2 memory a) internal pure returns (Fp2 memory) {
+        uint512 n0 = mulmod(a.c0, a.c0, P);
+        uint512 n1 = mulmod(7, mulmod(a.c1, a.c1, P), P);
+        uint512 invNorm = fpInv(fpSub(n0, n1));
+        return Fp2(mulmod(a.c0, invNorm, P), mulmod(fpNeg(a.c1), invNorm, P));
+    }
+
+    function f2Eq(Fp2 memory a, Fp2 memory b) internal pure returns (bool) {
+        return a.c0 == b.c0 && a.c1 == b.c1;
+    }
+
+    // ==================== Calldata Readers ====================
+
+    function readU64(bytes calldata data, uint256 off) internal pure returns (uint512 v) {
+        assembly {
+            v := shr(448, calldataload(add(data.offset, off)))
+        }
+    }
+
+    function readU16(bytes calldata data, uint256 off) internal pure returns (uint256 v) {
+        assembly {
+            v := shr(496, calldataload(add(data.offset, off)))
+        }
+    }
+
+    function readFp(bytes calldata data, uint256 off) internal pure returns (uint512 v) {
+        v = readU64(data, off);
+        require(v < P, "non-canonical fp");
+    }
+
+    function readFp2(bytes calldata data, uint256 off) internal pure returns (Fp2 memory) {
+        return Fp2(readFp(data, off), readFp(data, off + 8));
+    }
+
+    function readB32(bytes calldata data, uint256 off) internal pure returns (bytes32) {
+        return bytes32(data[off : off + 32]);
+    }
+
+    // ==================== Transcript (Keccak256 Fiat-Shamir) ====================
+
+    function squeezeFp(bytes32 state) internal pure returns (bytes32, uint512) {
+        while (true) {
+            state = keccak256(abi.encodePacked(state, uint8(0x01)));
+            uint256 w = uint256(state);
+            uint512 v0 = uint512(w >> 192);
+            if (v0 < P) return (state, v0);
+            uint512 v1 = uint512((w >> 128) & 0xffffffffffffffff);
+            if (v1 < P) return (state, v1);
+            uint512 v2 = uint512((w >> 64) & 0xffffffffffffffff);
+            if (v2 < P) return (state, v2);
+            uint512 v3 = uint512(w & 0xffffffffffffffff);
+            if (v3 < P) return (state, v3);
+        }
+    }
+
+    function squeezeFp2(bytes32 state) internal pure returns (bytes32, Fp2 memory) {
+        uint512 c0;
+        uint512 c1;
+        (state, c0) = squeezeFp(state);
+        (state, c1) = squeezeFp(state);
+        return (state, Fp2(c0, c1));
+    }
+
+    function squeezeFp2NonBase(bytes32 state) internal pure returns (bytes32, Fp2 memory) {
+        while (true) {
+            Fp2 memory x;
+            (state, x) = squeezeFp2(state);
+            if (x.c1 != 0) return (state, x);
+        }
+    }
+
+    function absorbFp2(bytes32 state, Fp2 memory x) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(state, uint64(x.c0), uint64(x.c1)));
+    }
+
+    // ==================== Main Entry Point ====================
+
+    function verifyProof(
+        uint256 chainId,
+        address poolAddress,
+        uint256 pool,
+        bytes32 root,
+        bytes32 nullifierHash,
+        address recipient,
+        uint256 fee,
+        bytes calldata proof
+    ) external pure returns (bool) {
+        PubIn memory pub = PubIn(chainId, poolAddress, pool, root, nullifierHash, recipient, fee);
+        return _verifyProofInner(pub, proof);
+    }
+
+    function _verifyProofInner(PubIn memory pub, bytes calldata proof) internal pure returns (bool) {
+        if (proof.length < OFF_PROOFS) return false;
+
+        uint256 nT  = readU16(proof, OFF_PROOF_LENS);
+        uint256 nQ  = readU16(proof, OFF_PROOF_LENS + 2);
+        uint256 nF1 = readU16(proof, OFF_PROOF_LENS + 4);
+        uint256 nF2 = readU16(proof, OFF_PROOF_LENS + 6);
+        if (proof.length != OFF_PROOFS + 32 * (nT + nQ + nF1 + nF2)) return false;
+
+        // 1. Replay Fiat-Shamir transcript, check DEEP identity & PoW, sample query indices
+        (bool ok1, Challenges memory ch, uint256[36] memory qIdx) = _transcriptAndDeep(pub, proof);
+        if (!ok1) return false;
+
+        // 2. Verify all 4 deduplicated Merkle multi-proofs
+        uint256 pOff = OFF_PROOFS;
+        if (!_verifyTraceAndQuotMerkle(proof, qIdx, pOff, nT, nQ)) return false;
+        pOff += 32 * (nT + nQ);
+        if (!_verifyFriMerkle(proof, qIdx, pOff, nF1, nF2)) return false;
+
+        // 3. Verify DEEP composition + FRI folding consistency across all 36 queries
+        return _verifyFriQueries(proof, ch, qIdx);
+    }
+
+    function _transcriptAndDeep(
+        PubIn memory pub,
+        bytes calldata proof
+    ) internal pure returns (bool, Challenges memory ch, uint256[36] memory qIdx) {
+        bytes32 st = keccak256("QSC-NotePool-V2-STARK-v1");
+        st = keccak256(abi.encodePacked(st, uint64(pub.chainId)));
+        st = keccak256(abi.encodePacked(st, pub.poolAddress));
+        st = keccak256(abi.encodePacked(st, uint64(pub.pool)));
+        st = keccak256(abi.encodePacked(st, pub.root));
+        st = keccak256(abi.encodePacked(st, pub.nullifierHash));
+        st = keccak256(abi.encodePacked(st, pub.recipient));
+        st = keccak256(abi.encodePacked(st, uint64(pub.fee)));
+
+        st = keccak256(abi.encodePacked(st, readB32(proof, OFF_TRACE_ROOT)));
+        (st, ch.alpha) = squeezeFp2(st);
+
+        st = keccak256(abi.encodePacked(st, readB32(proof, OFF_QUOT_ROOT)));
+        (st, ch.z) = squeezeFp2NonBase(st);
+        ch.gz = f2MulFp(ch.z, TRACE_GEN);
+
+        if (!_checkDeepIdentity(proof, ch, pub)) return (false, ch, qIdx);
+
+        // Absorb DEEP evals (30 Fp2 values at OFF_DEEP_Z)
+        for (uint256 i = 0; i < 30; i++) {
+            st = absorbFp2(st, readFp2(proof, OFF_DEEP_Z + i * 16));
+        }
+
+        (st, ch.beta)   = squeezeFp2(st);
+        (st, ch.gamma0) = squeezeFp2(st);
+
+        st = keccak256(abi.encodePacked(st, readB32(proof, OFF_FRI1_ROOT)));
+        (st, ch.gamma1) = squeezeFp2(st);
+
+        st = keccak256(abi.encodePacked(st, readB32(proof, OFF_FRI2_ROOT)));
+        (st, ch.gamma2) = squeezeFp2(st);
+
+        // Absorb FinalPoly[0..63] (and validate canonical Fp)
+        for (uint256 i = 0; i < FINAL_DEG; i++) {
+            Fp2 memory fp = readFp2(proof, OFF_FINAL_POLY + i * 16);
+            st = absorbFp2(st, fp);
+        }
+
+        // Check 16-bit PoW
+        uint64 powNonce = uint64(readU64(proof, OFF_POW_NONCE));
+        bytes32 powHash = keccak256(abi.encodePacked(st, powNonce));
+        if ((uint256(powHash) >> 240) != 0) return (false, ch, qIdx);
+        st = keccak256(abi.encodePacked(st, powNonce));
+
+        // Squeeze 36 query indices in [0, 32768)
+        uint256 got = 0;
+        while (got < NUM_QUERIES) {
+            st = keccak256(abi.encodePacked(st, uint8(0x02)));
+            uint256 w = uint256(st);
+            for (uint256 slot = 0; slot < 8 && got < NUM_QUERIES; slot++) {
+                uint256 shift = 224 - slot * 32;
+                qIdx[got] = ((w >> shift) & 0xffffffff) & 0x7fff;
+                got++;
+            }
+        }
+        return (true, ch, qIdx);
+    }
+
+    function _checkDeepIdentity(
+        bytes calldata proof,
+        Challenges memory ch,
+        PubIn memory pub
+    ) internal pure returns (bool) {
+        Fp2[13] memory dz;
+        Fp2[13] memory dgz;
+        Fp2[4] memory dq;
+        for (uint256 i = 0; i < NUM_COLS; i++) {
+            dz[i]  = readFp2(proof, OFF_DEEP_Z + i * 16);
+            dgz[i] = readFp2(proof, OFF_DEEP_GZ + i * 16);
+        }
+        for (uint256 k = 0; k < NUM_QUOTS; k++) {
+            dq[k] = readFp2(proof, OFF_DEEP_QZ + k * 16);
+        }
+        Fp2 memory lhs = _evalCombinedConstraint(dz, dgz, ch.z, ch.alpha, pub);
+        Fp2 memory z2N = ch.z;
+        for (uint256 s = 0; s < 11; s++) z2N = f2Sq(z2N);
+        Fp2 memory rhs = f2Add(dq[0], f2Mul(z2N, f2Add(dq[1], f2Mul(z2N, f2Add(dq[2], f2Mul(z2N, dq[3]))))));
+        return f2Eq(lhs, rhs);
+    }
+
+    // ==================== AIR Constraint Evaluator at DEEP point z ====================
+
+    function _applyM4Fp2(Fp2 memory x0, Fp2 memory x1, Fp2 memory x2, Fp2 memory x3)
+        internal pure returns (Fp2 memory y0, Fp2 memory y1, Fp2 memory y2, Fp2 memory y3)
+    {
+        Fp2 memory t0 = f2Add(x0, x1);
+        Fp2 memory t1 = f2Add(x2, x3);
+        Fp2 memory t2 = f2Add(f2Add(x1, x1), t1);
+        Fp2 memory t3 = f2Add(f2Add(x3, x3), t0);
+        Fp2 memory t4 = f2Add(f2MulFp(t1, 4), t3);
+        Fp2 memory t5 = f2Add(f2MulFp(t0, 4), t2);
+        y0 = f2Add(t3, t5);
+        y1 = t5;
+        y2 = f2Add(t2, t4);
+        y3 = t4;
+    }
+
+    function _applyMEFp2(Fp2[8] memory s) internal pure returns (Fp2[8] memory out) {
+        (Fp2 memory a0, Fp2 memory a1, Fp2 memory a2, Fp2 memory a3) = _applyM4Fp2(s[0], s[1], s[2], s[3]);
+        (Fp2 memory b0, Fp2 memory b1, Fp2 memory b2, Fp2 memory b3) = _applyM4Fp2(s[4], s[5], s[6], s[7]);
+        Fp2 memory sm;
+        sm = f2Add(a0, b0); out[0] = f2Add(a0, sm); out[4] = f2Add(b0, sm);
+        sm = f2Add(a1, b1); out[1] = f2Add(a1, sm); out[5] = f2Add(b1, sm);
+        sm = f2Add(a2, b2); out[2] = f2Add(a2, sm); out[6] = f2Add(b2, sm);
+        sm = f2Add(a3, b3); out[3] = f2Add(a3, sm); out[7] = f2Add(b3, sm);
+    }
+
+    function _applyMIFp2(Fp2[8] memory s) internal pure returns (Fp2[8] memory out) {
+        Fp2 memory sum = Fp2(0, 0);
+        for (uint256 j = 0; j < 8; j++) sum = f2Add(sum, s[j]);
+        for (uint256 j = 0; j < 8; j++) out[j] = f2Add(f2MulFp(s[j], uint512(j + 1)), sum);
+    }
+
+    function _evalRCExt(uint256 col, Fp2 memory y) internal pure returns (Fp2 memory res) {
+        uint512[8] memory c;
+        if (col == 0) c = [uint512(0x08b1381aa6deb7ba), 0x2ce775f9b02c4597, 0xb883d878dd0b4f7f, 0x5f06172e3ebadd3c, 0x24d16eb983f012a5, 0x98e43fa65cd88f05, 0xcc7f60fedbabcdcf, 0x6201a260eaa694dd];
+        else if (col == 1) c = [uint512(0x9832f6e15718e7d4), 0xa155d08406229051, 0x1cf6f8217baef256, 0xf85880786a3fbad3, 0xb3444713b2a77433, 0xb0b89dfe32335550, 0xbf769107aee6893c, 0xdf0ac12694df615d];
+        else if (col == 2) c = [uint512(0x60224b03a778323d), 0x9a0b1651c90608bc, 0x252aa494bfe5cd74, 0xb11d934cfdf3ab24, 0x1b2e630183faa0eb, 0xc5423b17ff8edf4c, 0xdf2d8095c70d93bc, 0x7602ca843189d5bc];
+        else if (col == 3) c = [uint512(0xa36cfa81fef03f55), 0x2c7214c5897b11ed, 0xb347b9edacf7bf92, 0xca18bf04719291a7, 0x878ca1e9e998adb9, 0x86aa112ac99ca94c, 0xc27b02332bc9c1f7, 0xc290bbc654be8ad3];
+        else if (col == 4) c = [uint512(0xf520a577dbe73784), 0x47f821693f2c5c12, 0x5fba7450258c4909, 0x708d872d8cf53df0, 0x1fda70cc036da477, 0x39a47e6bf5f62532, 0x8af9b6ac5409d387, 0x61343d0fff7a1b67];
+        else if (col == 5) c = [uint512(0x8b4bc6028e51f580), 0x1dc55b225ddf1b48, 0x33af60c58831c671, 0x61bcfd5861cfc13d, 0xab4ac708cddb1157, 0x98bc43d5b82a5075, 0x8885ac57e89c81fe, 0x6359d7dbf7bcb678];
+        else if (col == 6) c = [uint512(0x898edef19ea89d5d), 0xb6830271a5fb1484, 0x12e4076d4908f2e1, 0x47c71b994ede2459, 0xd5bbe925d9c98d90, 0x9230d6979ab0d065, 0x0d7c4c4b9b580864, 0x69f85dc054132679];
+        else c = [uint512(0x500dcea98c6bffaf), 0x9301ca77e47760c6, 0x05b9df7689ba5658, 0x24d9f4e2097c51cf, 0xe54f83ffb73b9699, 0xb0e6f62f031bf39f, 0x141d477b32ed4d78, 0x180a825e23b98247];
+
+        res = Fp2(c[7], 0);
+        for (uint256 i = 7; i > 0; i--) {
+            res = f2Add(f2Mul(res, y), Fp2(c[i - 1], 0));
+        }
+    }
+
+    function _evalRCInt(Fp2 memory y) internal pure returns (Fp2 memory res) {
+        uint512[22] memory c = [
+            uint512(0x91e2451d53c505e6), 0xfc941f89ff4c1415, 0xfe6f8837f64d373b, 0xcab63c28cb7d1a54,
+            0x2c0470751463091d, 0xa1b0264c197b9634, 0xe1e3af8dbf1c049a, 0xf897f819faacaaa9,
+            0x7e51b7424e46d19e, 0xf57611cec750800b, 0x77bb2ca0204df649, 0x8a7494001cd6da53,
+            0x91997e1760503665, 0x2010561cf758d3d7, 0x46cde6390b277fd9, 0xc2a3e1a2fdae1b92,
+            0x6c8c50cd42eb32a3, 0x2c96f7e7dcd45a47, 0x8850d1605d97fd34, 0x8370303faa5645fd,
+            0xd4d0978a5f44de2b, 0xf04ca385d077f746
+        ];
+        res = Fp2(c[21], 0);
+        for (uint256 i = 21; i > 0; i--) {
+            res = f2Add(f2Mul(res, y), Fp2(c[i - 1], 0));
+        }
+    }
+
+    function _computeDenoms(Fp2 memory x, Fp2 memory y) internal pure returns (Fp2[8] memory invD) {
+        Fp2[8] memory d;
+        // 0: Z_0 = Y - 1
+        d[0] = f2Sub(y, Fp2(1, 0));
+
+        // 1: Z_ext
+        uint512[8] memory extW = [
+            uint512(0x00003fffffffc000), 0xefffffff00000001, 0x0000040000000000, 0xfffffffeff000001,
+            0xfbffffff04000001, 0x000000ffffffff00, 0xffbfffff00000001, 0x0000001000000000
+        ];
+        Fp2 memory zExt = Fp2(1, 0);
+        for (uint256 i = 0; i < 8; i++) zExt = f2Mul(zExt, f2Sub(y, Fp2(extW[i], 0)));
+        d[1] = zExt;
+
+        // 2: Z_int
+        Fp2 memory zInt = Fp2(1, 0);
+        uint512 wPow = OMEGA32_5;
+        for (uint256 i = 0; i < 22; i++) {
+            zInt = f2Mul(zInt, f2Sub(y, Fp2(wPow, 0)));
+            wPow = mulmod(wPow, OMEGA_32, P);
+        }
+        d[2] = zInt;
+
+        // 3: Z_row0 = x - 1
+        d[3] = f2Sub(x, Fp2(1, 0));
+
+        // 4: Z_carry = prod_{k=0..30} (x - g^k)
+        Fp2 memory zCarry = Fp2(1, 0);
+        uint512 gPow = 1;
+        for (uint256 k = 0; k <= 30; k++) {
+            zCarry = f2Mul(zCarry, f2Sub(x, Fp2(gPow, 0)));
+            gPow = mulmod(gPow, TRACE_GEN, P);
+        }
+        d[4] = zCarry;
+
+        // 5: Z_row31 = x - g^31
+        d[5] = f2Sub(x, Fp2(G_31, 0));
+
+        // 6: Z_merkle = prod_{b=1..20} (x - g^(32*b + 31))
+        Fp2 memory zMerkle = Fp2(1, 0);
+        uint512 gCur = G_63;
+        for (uint256 b = 1; b <= 20; b++) {
+            zMerkle = f2Mul(zMerkle, f2Sub(x, Fp2(gCur, 0)));
+            gCur = mulmod(gCur, G_32, P);
+        }
+        d[6] = zMerkle;
+
+        // 7: Z_row703 = x - g^703
+        d[7] = f2Sub(x, Fp2(G_703, 0));
+
+        // Batch invert 8 denominators
+        Fp2[8] memory pref;
+        pref[0] = d[0];
+        for (uint256 i = 1; i < 8; i++) pref[i] = f2Mul(pref[i - 1], d[i]);
+        Fp2 memory inv = f2Inv(pref[7]);
+        for (uint256 i = 7; i > 0; i--) {
+            invD[i] = f2Mul(inv, pref[i - 1]);
+            inv = f2Mul(inv, d[i]);
+        }
+        invD[0] = inv;
+    }
+
+    function _evalPoseidonGroups(
+        Fp2[13] memory cur,
+        Fp2[13] memory nxt,
+        Fp2 memory y,
+        Fp2 memory alpha,
+        Fp2[8] memory invD
+    ) internal pure returns (Fp2 memory acc, Fp2 memory aPow) {
+        Fp2[8] memory sCur;
+        for (uint256 j = 0; j < 8; j++) sCur[j] = cur[j];
+        aPow = Fp2(1, 0);
+        acc = Fp2(0, 0);
+
+        // Group A (8): Initial M_E
+        {
+            Fp2[8] memory me0 = _applyMEFp2(sCur);
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 8; j++) {
+                gs = f2Add(gs, f2Mul(aPow, f2Sub(nxt[j], me0[j])));
+                aPow = f2Mul(aPow, alpha);
+            }
+            acc = f2Add(acc, f2Mul(gs, invD[0]));
+        }
+
+        // Group B (8): External rounds
+        {
+            Fp2[8] memory extIn;
+            for (uint256 j = 0; j < 8; j++) {
+                extIn[j] = f2Pow7(f2Add(sCur[j], _evalRCExt(j, y)));
+            }
+            Fp2[8] memory meExt = _applyMEFp2(extIn);
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 8; j++) {
+                gs = f2Add(gs, f2Mul(aPow, f2Sub(nxt[j], meExt[j])));
+                aPow = f2Mul(aPow, alpha);
+            }
+            acc = f2Add(acc, f2Mul(gs, invD[1]));
+        }
+
+        // Group C (8): Internal rounds
+        {
+            Fp2[8] memory intIn;
+            intIn[0] = f2Pow7(f2Add(sCur[0], _evalRCInt(y)));
+            for (uint256 j = 1; j < 8; j++) intIn[j] = sCur[j];
+            Fp2[8] memory miInt = _applyMIFp2(intIn);
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 8; j++) {
+                gs = f2Add(gs, f2Mul(aPow, f2Sub(nxt[j], miInt[j])));
+                aPow = f2Mul(aPow, alpha);
+            }
+            acc = f2Add(acc, f2Mul(gs, invD[2]));
+        }
+    }
+
+    function _evalMerkleGroup(
+        Fp2[13] memory cur,
+        Fp2[13] memory nxt,
+        EvalAcc memory ea
+    ) internal pure returns (Fp2 memory gs) {
+        Fp2 memory dir = cur[12];
+        gs = f2Mul(ea.aPow, f2Mul(dir, f2Sub(Fp2(1, 0), dir)));
+        ea.aPow = f2Mul(ea.aPow, ea.alpha);
+        for (uint256 j = 0; j < 4; j++) {
+            Fp2 memory d = f2Mul(dir, f2Sub(cur[8 + j], cur[j]));
+            gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(nxt[j], f2Add(cur[j], d))));
+            ea.aPow = f2Mul(ea.aPow, ea.alpha);
+        }
+        for (uint256 j = 0; j < 4; j++) {
+            Fp2 memory d = f2Mul(dir, f2Sub(cur[8 + j], cur[j]));
+            gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(nxt[4 + j], f2Sub(cur[8 + j], d))));
+            ea.aPow = f2Mul(ea.aPow, ea.alpha);
+        }
+    }
+
+    function _evalBoundaryGroups(
+        Fp2[13] memory cur,
+        Fp2[13] memory nxt,
+        Fp2[8] memory invD,
+        EvalAcc memory ea,
+        PubIn memory pub
+    ) internal pure returns (Fp2 memory) {
+        // Group D (8): Boundary at row 0
+        {
+            uint512[4] memory dom = [uint512(0x5153435f4e554c4c), 1, 0, 0];
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 4; j++) {
+                gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(cur[j], Fp2(dom[j], 0))));
+                ea.aPow = f2Mul(ea.aPow, ea.alpha);
+            }
+            for (uint256 j = 0; j < 4; j++) {
+                gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(cur[8 + j], cur[4 + j])));
+                ea.aPow = f2Mul(ea.aPow, ea.alpha);
+            }
+            ea.acc = f2Add(ea.acc, f2Mul(gs, invD[3]));
+        }
+
+        // Group E (4): Carry ns[0..3]
+        {
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 4; j++) {
+                gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(nxt[8 + j], cur[8 + j])));
+                ea.aPow = f2Mul(ea.aPow, ea.alpha);
+            }
+            ea.acc = f2Add(ea.acc, f2Mul(gs, invD[4]));
+        }
+
+        // Group F (8): Boundary at row 31
+        {
+            uint256 nhv = uint256(pub.nullifierHash);
+            uint512[4] memory nh = [
+                uint512(nhv >> 192),
+                uint512((nhv >> 128) & 0xffffffffffffffff),
+                uint512((nhv >> 64) & 0xffffffffffffffff),
+                uint512(nhv & 0xffffffffffffffff)
+            ];
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 4; j++) {
+                gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(cur[j], Fp2(nh[j], 0))));
+                ea.aPow = f2Mul(ea.aPow, ea.alpha);
+            }
+            for (uint256 j = 0; j < 4; j++) {
+                gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(nxt[j], cur[8 + j])));
+                ea.aPow = f2Mul(ea.aPow, ea.alpha);
+            }
+            ea.acc = f2Add(ea.acc, f2Mul(gs, invD[5]));
+        }
+
+        // Group G (9): Merkle routing
+        ea.acc = f2Add(ea.acc, f2Mul(_evalMerkleGroup(cur, nxt, ea), invD[6]));
+
+        // Group H (4): Boundary at row 703
+        {
+            uint256 rv = uint256(pub.root);
+            uint512[4] memory rt = [
+                uint512(rv >> 192),
+                uint512((rv >> 128) & 0xffffffffffffffff),
+                uint512((rv >> 64) & 0xffffffffffffffff),
+                uint512(rv & 0xffffffffffffffff)
+            ];
+            Fp2 memory gs = Fp2(0, 0);
+            for (uint256 j = 0; j < 4; j++) {
+                gs = f2Add(gs, f2Mul(ea.aPow, f2Sub(cur[j], Fp2(rt[j], 0))));
+                ea.aPow = f2Mul(ea.aPow, ea.alpha);
+            }
+            ea.acc = f2Add(ea.acc, f2Mul(gs, invD[7]));
+        }
+        return ea.acc;
+    }
+
+    function _evalCombinedConstraint(
+        Fp2[13] memory cur,
+        Fp2[13] memory nxt,
+        Fp2 memory x,
+        Fp2 memory alpha,
+        PubIn memory pub
+    ) internal pure returns (Fp2 memory) {
+        Fp2 memory y = f2Sq(f2Sq(f2Sq(f2Sq(f2Sq(x)))));
+        Fp2[8] memory invD = _computeDenoms(x, y);
+        (Fp2 memory acc, Fp2 memory aPow) = _evalPoseidonGroups(cur, nxt, y, alpha, invD);
+        return _evalBoundaryGroups(cur, nxt, invD, EvalAcc(acc, aPow, alpha), pub);
+    }
+
+    // ==================== Merkle Multi-Proof Verification ====================
+
+    struct MultiState {
+        bytes32 expectedRoot;
+        uint256 depth;
+        uint256 proofOff;
+        uint256 proofLen;
+        uint256 curLen;
+        uint256 pIdx;
+    }
+
+    function _sortAndDedup(uint256[36] memory rawIdx, bytes32[36] memory rawHashes)
+        internal pure returns (bool ok, uint256 curLen, uint256[36] memory idxs, bytes32[36] memory hs)
+    {
+        for (uint256 i = 0; i < NUM_QUERIES; i++) {
+            uint256 k = rawIdx[i];
+            bytes32 h = rawHashes[i];
+            uint256 j = i;
+            while (j > 0 && idxs[j - 1] > k) {
+                idxs[j] = idxs[j - 1];
+                hs[j] = hs[j - 1];
+                j--;
+            }
+            idxs[j] = k;
+            hs[j] = h;
+        }
+        curLen = 0;
+        for (uint256 i = 0; i < NUM_QUERIES; i++) {
+            if (curLen > 0 && idxs[curLen - 1] == idxs[i]) {
+                if (hs[curLen - 1] != hs[i]) return (false, 0, idxs, hs);
+            } else {
+                idxs[curLen] = idxs[i];
+                hs[curLen] = hs[i];
+                curLen++;
+            }
+        }
+        return (true, curLen, idxs, hs);
+    }
+
+    function _verifyMulti(
+        bytes32 expectedRoot,
+        uint256 depth,
+        uint256[36] memory rawIdx,
+        bytes32[36] memory rawHashes,
+        bytes calldata proof,
+        uint256 proofOff,
+        uint256 proofLen
+    ) internal pure returns (bool) {
+        MultiState memory ms = MultiState(expectedRoot, depth, proofOff, proofLen, 0, 0);
+        bool ok;
+        uint256[36] memory idxs;
+        bytes32[36] memory hs;
+        (ok, ms.curLen, idxs, hs) = _sortAndDedup(rawIdx, rawHashes);
+        if (!ok) return false;
+        return _foldMerkleLevels(ms, idxs, hs, proof);
+    }
+
+    function _foldMerkleLevels(
+        MultiState memory ms,
+        uint256[36] memory idxs,
+        bytes32[36] memory hs,
+        bytes calldata proof
+    ) internal pure returns (bool) {
+        for (uint256 lvl = 0; lvl < ms.depth; lvl++) {
+            uint256 nextLen = 0;
+            uint256 i = 0;
+            while (i < ms.curLen) {
+                uint256 idx = idxs[i];
+                bytes32 h;
+                if (i + 1 < ms.curLen && idxs[i + 1] == (idx ^ 1)) {
+                    h = keccak256(abi.encodePacked(hs[i], hs[i + 1]));
+                    i += 2;
+                } else {
+                    if (ms.pIdx >= ms.proofLen) return false;
+                    bytes32 sibH = readB32(proof, ms.proofOff + ms.pIdx * 32);
+                    ms.pIdx++;
+                    if ((idx & 1) == 0) {
+                        h = keccak256(abi.encodePacked(hs[i], sibH));
+                    } else {
+                        h = keccak256(abi.encodePacked(sibH, hs[i]));
+                    }
+                    i++;
+                }
+                idxs[nextLen] = idx >> 1;
+                hs[nextLen] = h;
+                nextLen++;
+            }
+            ms.curLen = nextLen;
+        }
+        return ms.pIdx == ms.proofLen && ms.curLen == 1 && hs[0] == ms.expectedRoot;
+    }
+
+    function _verifyTraceAndQuotMerkle(
+        bytes calldata proof,
+        uint256[36] memory qIdx,
+        uint256 pOff,
+        uint256 nT,
+        uint256 nQ
+    ) internal pure returns (bool) {
+        bytes32[36] memory tHashes;
+        bytes32[36] memory qHashes;
+        for (uint256 qi = 0; qi < NUM_QUERIES; qi++) {
+            uint256 tOff = OFF_TR_LEAVES + qi * 208;
+            tHashes[qi] = keccak256(proof[tOff : tOff + 208]);
+            uint256 qOff = OFF_Q_LEAVES + qi * 128;
+            qHashes[qi] = keccak256(proof[qOff : qOff + 128]);
+        }
+        if (!_verifyMulti(readB32(proof, OFF_TRACE_ROOT), 15, qIdx, tHashes, proof, pOff, nT)) {
+            return false;
+        }
+        return _verifyMulti(readB32(proof, OFF_QUOT_ROOT), 15, qIdx, qHashes, proof, pOff + nT * 32, nQ);
+    }
+
+    function _verifyFriMerkle(
+        bytes calldata proof,
+        uint256[36] memory qIdx,
+        uint256 pOff,
+        uint256 nF1,
+        uint256 nF2
+    ) internal pure returns (bool) {
+        uint256[36] memory idx1;
+        uint256[36] memory idx2;
+        bytes32[36] memory f1Hashes;
+        bytes32[36] memory f2Hashes;
+        for (uint256 qi = 0; qi < NUM_QUERIES; qi++) {
+            uint256 k1 = qIdx[qi] & 0x1fff; // % 8192
+            uint256 k2 = k1 & 0x7ff;        // % 2048
+            idx1[qi] = k1;
+            idx2[qi] = k2;
+            uint256 f1Off = OFF_F1_LEAVES + qi * 64;
+            f1Hashes[qi] = keccak256(proof[f1Off : f1Off + 64]);
+            uint256 f2Off = OFF_F2_LEAVES + qi * 64;
+            f2Hashes[qi] = keccak256(proof[f2Off : f2Off + 64]);
+        }
+        if (!_verifyMulti(readB32(proof, OFF_FRI1_ROOT), 13, idx1, f1Hashes, proof, pOff, nF1)) {
+            return false;
+        }
+        return _verifyMulti(readB32(proof, OFF_FRI2_ROOT), 11, idx2, f2Hashes, proof, pOff + nF1 * 32, nF2);
+    }
+
+    // ==================== FRI Query Folding Verification ====================
+
+    function _f2MulStack(uint512 a0, uint512 a1, uint512 b0, uint512 b1)
+        internal pure returns (uint512 c0, uint512 c1)
+    {
+        c0 = addmod(mulmod(a0, b0, P), mulmod(7, mulmod(a1, b1, P), P), P);
+        c1 = addmod(mulmod(a0, b1, P), mulmod(a1, b0, P), P);
+    }
+
+    function _fold2Stack(
+        uint512 a0, uint512 a1,
+        uint512 b0, uint512 b1,
+        uint512 inv2X,
+        uint512 g0, uint512 g1
+    ) internal pure returns (uint512 r0, uint512 r1) {
+        uint512 e0 = mulmod(addmod(a0, b0, P), INV2, P);
+        uint512 e1 = mulmod(addmod(a1, b1, P), INV2, P);
+        uint512 o0 = mulmod(fpSub(a0, b0), inv2X, P);
+        uint512 o1 = mulmod(fpSub(a1, b1), inv2X, P);
+        (uint512 m0, uint512 m1) = _f2MulStack(g0, g1, o0, o1);
+        r0 = addmod(e0, m0, P);
+        r1 = addmod(e1, m1, P);
+    }
+
+    function _fold2(Fp2 memory fx, Fp2 memory fNegX, uint512 inv2X, Fp2 memory gamma)
+        internal pure returns (Fp2 memory)
+    {
+        (uint512 r0, uint512 r1) = _fold2Stack(fx.c0, fx.c1, fNegX.c0, fNegX.c1, inv2X, gamma.c0, gamma.c1);
+        return Fp2(r0, r1);
+    }
+
+    function _fold4(Fp2[4] memory q, uint512 y, Fp2 memory gamma) internal pure returns (Fp2 memory) {
+        uint512 invY = fpInv(y);
+        uint512 inv2Y = mulmod(INV2, invY, P);
+        uint512 inv2IY = mulmod(inv2Y, fpNeg(OMEGA_4), P);
+        (uint512 g00, uint512 g01) = _fold2Stack(q[0].c0, q[0].c1, q[2].c0, q[2].c1, inv2Y, gamma.c0, gamma.c1);
+        (uint512 g10, uint512 g11) = _fold2Stack(q[1].c0, q[1].c1, q[3].c0, q[3].c1, inv2IY, gamma.c0, gamma.c1);
+        uint512 inv2Y2 = mulmod(INV2, mulmod(invY, invY, P), P);
+        (uint512 gsq0, uint512 gsq1) = _f2MulStack(gamma.c0, gamma.c1, gamma.c0, gamma.c1);
+        (uint512 r0, uint512 r1) = _fold2Stack(g00, g01, g10, g11, inv2Y2, gsq0, gsq1);
+        return Fp2(r0, r1);
+    }
+
+    function _evalDeepHalf(
+        bytes calldata proof,
+        uint256 tOff,
+        uint256 qOff,
+        uint512 x,
+        Challenges memory ch,
+        DeepCtx memory ctx
+    ) internal pure returns (Fp2 memory) {
+        uint512 nz0 = 0;
+        uint512 nz1 = 0;
+        uint512 ng0 = 0;
+        uint512 ng1 = 0;
+        for (uint256 c = 0; c < NUM_COLS; c++) {
+            uint512 v = readFp(proof, tOff + c * 8);
+            {
+                Fp2 memory dzc = ctx.dz[c];
+                Fp2 memory bc = ctx.bPow[c];
+                uint512 d0 = fpSub(v, dzc.c0);
+                uint512 d1 = fpNeg(dzc.c1);
+                (uint512 m0, uint512 m1) = _f2MulStack(bc.c0, bc.c1, d0, d1);
+                nz0 = addmod(nz0, m0, P);
+                nz1 = addmod(nz1, m1, P);
+            }
+            {
+                Fp2 memory dgzc = ctx.dgz[c];
+                Fp2 memory bgc = ctx.bPow[NUM_COLS + c];
+                uint512 d0 = fpSub(v, dgzc.c0);
+                uint512 d1 = fpNeg(dgzc.c1);
+                (uint512 m0, uint512 m1) = _f2MulStack(bgc.c0, bgc.c1, d0, d1);
+                ng0 = addmod(ng0, m0, P);
+                ng1 = addmod(ng1, m1, P);
+            }
+        }
+        for (uint256 k = 0; k < NUM_QUOTS; k++) {
+            uint512 q0 = readFp(proof, qOff + k * 16);
+            uint512 q1 = readFp(proof, qOff + k * 16 + 8);
+            Fp2 memory dqk = ctx.dq[k];
+            Fp2 memory bk = ctx.bPow[2 * NUM_COLS + k];
+            (uint512 m0, uint512 m1) = _f2MulStack(bk.c0, bk.c1, fpSub(q0, dqk.c0), fpSub(q1, dqk.c1));
+            nz0 = addmod(nz0, m0, P);
+            nz1 = addmod(nz1, m1, P);
+        }
+        Fp2 memory iz = f2Inv(Fp2(fpSub(x, ch.z.c0), fpNeg(ch.z.c1)));
+        Fp2 memory igz = f2Inv(Fp2(fpSub(x, ch.gz.c0), fpNeg(ch.gz.c1)));
+        (uint512 r0, uint512 r1) = _f2MulStack(nz0, nz1, iz.c0, iz.c1);
+        (uint512 s0, uint512 s1) = _f2MulStack(ng0, ng1, igz.c0, igz.c1);
+        return Fp2(addmod(r0, s0, P), addmod(r1, s1, P));
+    }
+
+    function _evalFinalPoly(bytes calldata proof, uint512 y3) internal pure returns (Fp2 memory) {
+        uint256 off = OFF_FINAL_POLY + (FINAL_DEG - 1) * 16;
+        uint512 r0 = readFp(proof, off);
+        uint512 r1 = readFp(proof, off + 8);
+        for (uint256 i = FINAL_DEG - 1; i > 0; i--) {
+            off -= 16;
+            r0 = addmod(mulmod(r0, y3, P), readFp(proof, off), P);
+            r1 = addmod(mulmod(r1, y3, P), readFp(proof, off + 8), P);
+        }
+        return Fp2(r0, r1);
+    }
+
+    function _verifyFriQueries(
+        bytes calldata proof,
+        Challenges memory ch,
+        uint256[36] memory qIdx
+    ) internal pure returns (bool) {
+        DeepCtx memory ctx;
+        ctx.bPow[0] = Fp2(1, 0);
+        for (uint256 i = 1; i < 30; i++) ctx.bPow[i] = f2Mul(ctx.bPow[i - 1], ch.beta);
+        for (uint256 i = 0; i < NUM_COLS; i++) {
+            ctx.dz[i]  = readFp2(proof, OFF_DEEP_Z + i * 16);
+            ctx.dgz[i] = readFp2(proof, OFF_DEEP_GZ + i * 16);
+        }
+        for (uint256 k = 0; k < NUM_QUOTS; k++) ctx.dq[k] = readFp2(proof, OFF_DEEP_QZ + k * 16);
+
+        for (uint256 qi = 0; qi < NUM_QUERIES; qi++) {
+            if (!_verifyOneQuery(proof, ch, ctx, qi, qIdx[qi])) return false;
+        }
+        return true;
+    }
+
+    function _computeF1Val(
+        bytes calldata proof,
+        Challenges memory ch,
+        DeepCtx memory ctx,
+        uint256 qi,
+        uint256 idx
+    ) internal pure returns (Fp2 memory) {
+        uint512 x = mulmod(COSET_S0, fpPow(OMEGA_L, uint512(idx)), P);
+        Fp2 memory vPos = _evalDeepHalf(proof, OFF_TR_LEAVES + qi * 208, OFF_Q_LEAVES + qi * 128, x, ch, ctx);
+        Fp2 memory vNeg = _evalDeepHalf(proof, OFF_TR_LEAVES + qi * 208 + 104, OFF_Q_LEAVES + qi * 128 + 64, fpNeg(x), ch, ctx);
+        return _fold2(vPos, vNeg, mulmod(INV2, fpInv(x), P), ch.gamma0);
+    }
+
+    function _verifyOneQuery(
+        bytes calldata proof,
+        Challenges memory ch,
+        DeepCtx memory ctx,
+        uint256 qi,
+        uint256 idx
+    ) internal pure returns (bool) {
+        Fp2 memory f1Val = _computeF1Val(proof, ch, ctx, qi, idx);
+
+        uint256 k1 = idx & 0x1fff;
+        Fp2 memory f2Val;
+        {
+            Fp2[4] memory f1q;
+            uint256 f1Base = OFF_F1_LEAVES + qi * 64;
+            for (uint256 j = 0; j < 4; j++) f1q[j] = readFp2(proof, f1Base + j * 16);
+            if (!f2Eq(f1q[idx >> 13], f1Val)) return false;
+            uint512 y1 = mulmod(S1, fpPow(OMEGA_L1, uint512(k1)), P);
+            f2Val = _fold4(f1q, y1, ch.gamma1);
+        }
+
+        uint256 k2 = k1 & 0x7ff;
+        Fp2 memory f3Val;
+        {
+            Fp2[4] memory f2q;
+            uint256 f2Base = OFF_F2_LEAVES + qi * 64;
+            for (uint256 j = 0; j < 4; j++) f2q[j] = readFp2(proof, f2Base + j * 16);
+            if (!f2Eq(f2q[k1 >> 11], f2Val)) return false;
+            uint512 y2 = mulmod(S2, fpPow(OMEGA_L2, uint512(k2)), P);
+            f3Val = _fold4(f2q, y2, ch.gamma2);
+        }
+
+        uint512 y3 = mulmod(S3, fpPow(OMEGA_L3, uint512(k2)), P);
+        return f2Eq(f3Val, _evalFinalPoly(proof, y3));
+    }
+}

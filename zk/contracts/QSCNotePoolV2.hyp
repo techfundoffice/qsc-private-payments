@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-3.0
+// Quantum Solution Coin (QSC) — Post-Quantum Zero-Knowledge Note Pool v2 (chain 7217).
+//
+// Truly untraceable withdrawals:
+// - Hash-based note commitments in an incremental Merkle tree (depth 20) using Poseidon2
+//   over Goldilocks (p = 2^64 - 2^32 + 1, t = 8, R_F = 8, R_P = 22, 256-bit digest).
+// - Withdrawals verify a transparent, post-quantum FRI-STARK proof on-chain via
+//   QSCStarkVerifier proving knowledge of (nullifierSecret, secret, Merkle path)
+//   without revealing which deposit is being spent.
+// - Recipient, pool denomination, root, nullifierHash, chainId, pool address and fee
+//   are bound in the Fiat-Shamir transcript.
+// - No owner, no admin, no pause, no sweep: nobody can take pooled funds.
+// - Unaudited.
+pragma hyperion >=0.3.0;
+
+interface IQSCStarkVerifier {
+    function verifyProof(
+        uint256 chainId,
+        address poolAddress,
+        uint256 pool,
+        bytes32 root,
+        bytes32 nullifierHash,
+        address recipient,
+        uint256 fee,
+        bytes calldata proof
+    ) external pure returns (bool);
+}
+
+contract QSCNotePoolV2 {
+    uint512 constant P = 0xffffffff00000001;
+
+    uint32 public constant LEVELS = 20;
+    uint32 public constant ROOT_HISTORY = 100;
+    uint32 public constant POOL_COUNT = 4;
+
+    IQSCStarkVerifier public immutable verifier;
+
+    uint private _locked;
+
+    mapping(uint256 => uint32) public nextIndex;
+    mapping(uint256 => mapping(uint256 => bytes32)) public filledSubtrees;
+    mapping(uint256 => mapping(uint256 => bytes32)) public zeros;
+    mapping(uint256 => mapping(uint256 => bytes32)) public roots;
+    mapping(uint256 => uint32) public currentRootIndex;
+    mapping(uint256 => bytes32) public currentRoot;
+    mapping(uint256 => uint256) public deposits;
+    mapping(uint256 => uint256) public withdrawals;
+
+    mapping(uint256 => mapping(bytes32 => bool)) public commitments;
+    mapping(uint256 => mapping(bytes32 => bool)) public nullifierSpent;
+
+    event Deposit(uint256 indexed pool, bytes32 indexed commitment, uint32 leafIndex, uint256 timestamp);
+    event Withdrawal(uint256 indexed pool, address indexed recipient, bytes32 nullifierHash);
+
+    modifier nonReentrant() {
+        require(_locked == 0, "reentrant call");
+        _locked = 1;
+        _;
+        _locked = 0;
+    }
+
+    constructor(address _verifier) {
+        require(_verifier != address(0), "verifier zero");
+        verifier = IQSCStarkVerifier(_verifier);
+
+        // EmptyLeaf = [0x5153435f454d5054, 0, 0, 0] ("QSC_EMPT", 0, 0, 0)
+        bytes32 emptyLeaf = packDigest(0x5153435f454d5054, 0, 0, 0);
+        bytes32[20] memory zArr;
+        bytes32 cur = emptyLeaf;
+        for (uint32 i = 0; i < LEVELS; i++) {
+            zArr[i] = cur;
+            cur = poseidon2Hash2(cur, cur);
+        }
+        bytes32 emptyRoot = cur;
+
+        for (uint256 p = 0; p < POOL_COUNT; p++) {
+            for (uint32 i = 0; i < LEVELS; i++) {
+                zeros[p][i] = zArr[i];
+                filledSubtrees[p][i] = zArr[i];
+            }
+            roots[p][0] = emptyRoot;
+            currentRoot[p] = emptyRoot;
+        }
+    }
+
+    receive() external payable {
+        revert("use deposit()");
+    }
+
+    fallback() external payable {
+        revert("unknown call");
+    }
+
+    function denomination(uint256 pool) public pure returns (uint256) {
+        if (pool == 0) return 1 * 10 ** 18;
+        if (pool == 1) return 10 * 10 ** 18;
+        if (pool == 2) return 100 * 10 ** 18;
+        if (pool == 3) return 1000 * 10 ** 18;
+        revert("unknown pool");
+    }
+
+    function isCanonicalDigest(bytes32 d) public pure returns (bool) {
+        (uint512 a, uint512 b, uint512 c, uint512 e) = unpackDigest(d);
+        return a < P && b < P && c < P && e < P;
+    }
+
+    function deposit(uint256 pool, bytes32 commitment) external payable nonReentrant {
+        require(pool < POOL_COUNT, "unknown pool");
+        require(msg.value == denomination(pool), "wrong denomination");
+        require(commitment != bytes32(0), "empty commitment");
+        require(isCanonicalDigest(commitment), "non-canonical commitment");
+        require(!commitments[pool][commitment], "duplicate commitment");
+
+        uint32 idx = nextIndex[pool];
+        require(idx < (uint32(1) << LEVELS), "merkle tree full");
+
+        commitments[pool][commitment] = true;
+
+        uint32 cur = idx;
+        bytes32 h = commitment;
+        for (uint32 i = 0; i < LEVELS; i++) {
+            if (cur % 2 == 0) {
+                filledSubtrees[pool][i] = h;
+                h = poseidon2Hash2(h, zeros[pool][i]);
+            } else {
+                h = poseidon2Hash2(filledSubtrees[pool][i], h);
+            }
+            cur /= 2;
+        }
+
+        uint32 ri = (currentRootIndex[pool] + 1) % ROOT_HISTORY;
+        currentRootIndex[pool] = ri;
+        roots[pool][ri] = h;
+        currentRoot[pool] = h;
+        nextIndex[pool] = idx + 1;
+        deposits[pool] += 1;
+
+        emit Deposit(pool, commitment, idx, block.timestamp);
+    }
+
+    function isKnownRoot(uint256 pool, bytes32 root) public view returns (bool) {
+        if (pool >= POOL_COUNT || root == bytes32(0)) return false;
+        uint32 cur = currentRootIndex[pool];
+        uint32 i = cur;
+        do {
+            if (roots[pool][i] == root) return true;
+            if (i == 0) i = ROOT_HISTORY;
+            i--;
+        } while (i != cur);
+        return false;
+    }
+
+    /// Private withdrawal: verifies a post-quantum FRI-STARK proof on-chain.
+    /// Does NOT reveal which deposit commitment is spent.
+    function withdraw(
+        uint256 pool,
+        bytes32 root,
+        bytes32 nullifierHash,
+        address payable recipient,
+        uint256 fee,
+        bytes calldata proof
+    ) external nonReentrant {
+        require(pool < POOL_COUNT, "unknown pool");
+        require(fee == 0, "fee must be zero");
+        require(recipient != address(0), "recipient zero");
+        require(isCanonicalDigest(root), "non-canonical root");
+        require(isCanonicalDigest(nullifierHash), "non-canonical nullifier");
+        require(isKnownRoot(pool, root), "unknown root");
+        require(!nullifierSpent[pool][nullifierHash], "note already withdrawn");
+
+        require(
+            verifier.verifyProof(block.chainid, address(this), pool, root, nullifierHash, recipient, fee, proof),
+            "invalid zk proof"
+        );
+
+        nullifierSpent[pool][nullifierHash] = true;
+        withdrawals[pool] += 1;
+
+        (bool ok, ) = recipient.call{value: denomination(pool)}("");
+        require(ok, "payment to recipient failed");
+
+        emit Withdrawal(pool, recipient, nullifierHash);
+    }
+
+    function poolBalance(uint256 pool) external view returns (uint256) {
+        return (deposits[pool] - withdrawals[pool]) * denomination(pool);
+    }
+
+    // ==================== Poseidon2 over Goldilocks (t=8, R_F=8, R_P=22) ====================
+
+    function packDigest(uint512 a, uint512 b, uint512 c, uint512 d) public pure returns (bytes32) {
+        return bytes32(uint256((a << 192) | (b << 128) | (c << 64) | d));
+    }
+
+    function unpackDigest(bytes32 h) public pure returns (uint512 a, uint512 b, uint512 c, uint512 d) {
+        uint256 v = uint256(h);
+        a = uint512(v >> 192);
+        b = uint512((v >> 128) & 0xffffffffffffffff);
+        c = uint512((v >> 64) & 0xffffffffffffffff);
+        d = uint512(v & 0xffffffffffffffff);
+    }
+
+    function pow7(uint512 x) internal pure returns (uint512) {
+        uint512 x2 = mulmod(x, x, P);
+        uint512 x3 = mulmod(x2, x, P);
+        uint512 x6 = mulmod(x3, x3, P);
+        return mulmod(x6, x, P);
+    }
+
+    function applyM4(uint512 x0, uint512 x1, uint512 x2, uint512 x3)
+        internal pure returns (uint512 y0, uint512 y1, uint512 y2, uint512 y3)
+    {
+        uint512 t0 = addmod(x0, x1, P);
+        uint512 t1 = addmod(x2, x3, P);
+        uint512 t2 = addmod(addmod(x1, x1, P), t1, P);
+        uint512 t3 = addmod(addmod(x3, x3, P), t0, P);
+        uint512 t4 = addmod(mulmod(4, t1, P), t3, P);
+        uint512 t5 = addmod(mulmod(4, t0, P), t2, P);
+        y0 = addmod(t3, t5, P);
+        y1 = t5;
+        y2 = addmod(t2, t4, P);
+        y3 = t4;
+    }
+
+    function applyME(uint512[8] memory s) internal pure {
+        (uint512 a0, uint512 a1, uint512 a2, uint512 a3) = applyM4(s[0], s[1], s[2], s[3]);
+        (uint512 b0, uint512 b1, uint512 b2, uint512 b3) = applyM4(s[4], s[5], s[6], s[7]);
+        uint512 sum0 = addmod(a0, b0, P);
+        uint512 sum1 = addmod(a1, b1, P);
+        uint512 sum2 = addmod(a2, b2, P);
+        uint512 sum3 = addmod(a3, b3, P);
+        s[0] = addmod(a0, sum0, P); s[4] = addmod(b0, sum0, P);
+        s[1] = addmod(a1, sum1, P); s[5] = addmod(b1, sum1, P);
+        s[2] = addmod(a2, sum2, P); s[6] = addmod(b2, sum2, P);
+        s[3] = addmod(a3, sum3, P); s[7] = addmod(b3, sum3, P);
+    }
+
+    function applyMI(uint512[8] memory s) internal pure {
+        uint512 sum = addmod(
+            addmod(addmod(s[0], s[1], P), addmod(s[2], s[3], P), P),
+            addmod(addmod(s[4], s[5], P), addmod(s[6], s[7], P), P),
+            P
+        );
+        s[0] = addmod(s[0], sum, P);
+        s[1] = addmod(mulmod(2, s[1], P), sum, P);
+        s[2] = addmod(mulmod(3, s[2], P), sum, P);
+        s[3] = addmod(mulmod(4, s[3], P), sum, P);
+        s[4] = addmod(mulmod(5, s[4], P), sum, P);
+        s[5] = addmod(mulmod(6, s[5], P), sum, P);
+        s[6] = addmod(mulmod(7, s[6], P), sum, P);
+        s[7] = addmod(mulmod(8, s[7], P), sum, P);
+    }
+
+    function extRound(
+        uint512[8] memory s,
+        uint512 c0, uint512 c1, uint512 c2, uint512 c3,
+        uint512 c4, uint512 c5, uint512 c6, uint512 c7
+    ) internal pure {
+        s[0] = pow7(addmod(s[0], c0, P));
+        s[1] = pow7(addmod(s[1], c1, P));
+        s[2] = pow7(addmod(s[2], c2, P));
+        s[3] = pow7(addmod(s[3], c3, P));
+        s[4] = pow7(addmod(s[4], c4, P));
+        s[5] = pow7(addmod(s[5], c5, P));
+        s[6] = pow7(addmod(s[6], c6, P));
+        s[7] = pow7(addmod(s[7], c7, P));
+        applyME(s);
+    }
+
+    function intRound(uint512[8] memory s, uint512 c0) internal pure {
+        s[0] = pow7(addmod(s[0], c0, P));
+        applyMI(s);
+    }
+
+    function poseidon2Hash2(bytes32 left, bytes32 right) public pure returns (bytes32) {
+        uint512[8] memory s;
+        (s[0], s[1], s[2], s[3]) = unpackDigest(left);
+        (s[4], s[5], s[6], s[7]) = unpackDigest(right);
+
+        applyME(s);
+
+        // 4 initial external rounds
+        extRound(s, 0x51c7edb71002787b, 0x7f7164337c625329, 0x5fc6df0889a1a1b9, 0xa6d833be0197bce9, 0x5c5bfade74ed63b9, 0x8311653413bb24d6, 0x9a979a4b9c79cd92, 0x1a77fe8c117f5c0c);
+        extRound(s, 0xa6daa570e5441d3f, 0xf353dfc5d2fda60d, 0x4222195098f29e2c, 0x58d7a72854c56d5e, 0x181248a4223567f3, 0x822e278991b37048, 0x52bd794d7c1897f0, 0xf8928705174f15fb);
+        extRound(s, 0x13ef0c24fab5963b, 0x8f33e4d158af9589, 0x9d9840526032067b, 0xacbeeefd6d1f1032, 0x0c7d86317257e494, 0x0faac32dcf5663db, 0x56c16bffc75d93e8, 0xdc5b4e2a28529977);
+        extRound(s, 0x75da14d031c5e73c, 0xcf047a40ea61ae61, 0xff37391013f24c25, 0x62c95f61184cf9c2, 0x8ff1f3640f50e6fa, 0x79ac1baaaebee3ec, 0xb44426e9849d67dc, 0x0006a341a8594767);
+
+        // 22 internal rounds
+        intRound(s, 0x973ef39f20cee9ff);
+        intRound(s, 0x2d3b71cfa7761bd0);
+        intRound(s, 0x7c915d3efe41f016);
+        intRound(s, 0xa5e4b0fc0b6e421a);
+        intRound(s, 0x08887d8f1b8d19a1);
+        intRound(s, 0x3485b616ddc30ceb);
+        intRound(s, 0xef329156486b9c0c);
+        intRound(s, 0x835658f75125331d);
+        intRound(s, 0x7123b5ece1e309c7);
+        intRound(s, 0x815f456097abe428);
+        intRound(s, 0x976f15f2d3cc955e);
+        intRound(s, 0xd1d6cbebe7a3866a);
+        intRound(s, 0xf91a0e8e05ff13bb);
+        intRound(s, 0x1688c1ca4adfbf6d);
+        intRound(s, 0x84ddee8c0c04bb47);
+        intRound(s, 0x22ab927e8784c41d);
+        intRound(s, 0x4fa56a5139d018ff);
+        intRound(s, 0x844dc653b53a1f26);
+        intRound(s, 0x4bb37879c8510504);
+        intRound(s, 0x2a1ebd8be982af39);
+        intRound(s, 0xf86a2db0704fe159);
+        intRound(s, 0x1cd8e789d4848602);
+
+        // 4 final external rounds
+        extRound(s, 0xed872e81d1823f61, 0xf69073b2a9a9e7ad, 0x8b2a528b969a72bb, 0x4a6e406ecc508456, 0x35bd16626845daaa, 0x65249f60c272e6ff, 0x88e89521cddbc7ee, 0x1be850dc19b89576);
+        extRound(s, 0x0bbd732aa27ea8b1, 0x55e4922cf503c957, 0x276de3f36f3c0b95, 0x8317d4cdfa9e3fd4, 0xf5f41787953402bd, 0x1853a90f7c03ac1d, 0x315100b1c3b2fb1d, 0xa942ad3b7edd722d);
+        extRound(s, 0x6795bcf1a22bc1f7, 0x663288a516f255d5, 0xbe7871cb468472a8, 0x663dbdbaef2ab1fe, 0x0ffa2c206f128795, 0xc392b6b9603a0d74, 0x0ed059633cda912b, 0xb73a0d2ccb9f0680);
+        extRound(s, 0xf0772460ae4419a6, 0x68246ffde01db7fb, 0x3eeb7d63358c2ffb, 0x52ee51b69d5aab72, 0xcfb5e20eecde723b, 0x5fcabcbb183c5025, 0x4c96e5cf183ac26d, 0x5badb189d80d0ca4);
+
+        return packDigest(s[0], s[1], s[2], s[3]);
+    }
+}

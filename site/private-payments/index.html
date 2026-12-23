@@ -1,81 +1,154 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Post-quantum note pool · Quantum Solution Coin</title>
-<meta name="description" content="Post-quantum note pool on QSC mainnet (chain 7217): hash-based note commitments and nullifiers for native QSC. Unaudited. Withdrawals are not private yet.">
+<title>Post-quantum private payments · Quantum Solution Coin</title>
+<meta name="description" content="Post-quantum zero-knowledge private payments (Note Pool v2, FRI-STARK) and legacy v1 note pool on QSC mainnet (chain 7217). Unaudited.">
 <link rel="icon" href="/favicon.svg">
 <link rel="stylesheet" href="/private-payments/app.css">
 <script src="/private-payments/keccak.js" defer></script>
 <script src="/private-payments/app.js" defer></script>
 </head><body>
-<header class="top"><div class="in"><a class="logo" href="/">← QSC home</a><nav><a href="/#wallet">Wallet</a><a href="/vault">Vault</a><a href="/?hub=1#explorer">Explorer</a></nav></div></header>
+<header class="top"><div class="in"><a class="logo" href="/">← QSC home</a><nav><a href="/#wallet">Wallet</a><a href="/vault">Vault</a><a href="/?hub=1#explorer">Explorer</a><a href="/api-docs">API</a></nav></div></header>
 <main>
 <section class="hero">
-<div class="eyebrow">QSC mainnet · chain 7217</div>
-<h1>Post-quantum note pool</h1>
-<p class="lead">Deposit a fixed amount of native QSC (1, 10, 100 or 1,000 QSC) together with a secret <b>note</b> that your browser creates. Later, anyone holding the note can withdraw that amount to the recipient address written into the note. The commitments and the Merkle tree use keccak256, a hash function with no known quantum break.</p>
-<div class="warn" role="note"><b>Read this before you deposit.</b>
+<div class="eyebrow">QSC mainnet · chain 7217 · hash-based post-quantum FRI-STARK</div>
+<h1>Post-quantum private payments</h1>
+<p class="lead">Deposit a fixed amount of native QSC (1, 10, 100 or 1,000 QSC) into the <b>Note Pool v2</b> and withdraw it later to any fresh QSC address with a transparent, hash-based <b>FRI-STARK zero-knowledge proof</b> generated in your browser and verified on-chain. No elliptic curves, no trusted setup, and no wallet or gas required on the recipient address.</p>
+
+<div class="modebar" role="tablist" aria-label="Pool version">
+  <button id="tabV2" class="modebtn active" type="button" role="tab" aria-selected="true">v2 · Private (zero-knowledge STARK)</button>
+  <button id="tabV1" class="modebtn" type="button" role="tab" aria-selected="false">v1 · Legacy (non-private keccak256)</button>
+</div>
+
+<div id="bannerV2" class="good" role="note"><b>Note Pool v2 — Private withdrawals (unaudited).</b>
 <ul>
-<li><b>Withdrawals are not private yet.</b> There is no zero-knowledge proof in the contract yet (that work is underway). A withdrawal publishes the note's secrets, so anyone can link it to its deposit. Do not use this pool expecting privacy.</li>
-<li><b>Unaudited.</b> The contract, this page and the wallet have not been reviewed by an outside auditor. Use small amounts only.</li>
-<li><b>The note is the only key to the funds.</b> If you lose the note file, nobody can withdraw the deposit. There is no admin, no reset and no recovery.</li>
-<li>The withdrawal always pays the recipient fixed when the note was created.</li>
+<li><b>Unlinkable withdrawals:</b> your browser proves Merkle membership + nullifier ownership in WebAssembly (<code>prover.wasm</code>) without revealing which deposit is spent. The proof binds the recipient, pool, root, nullifier, chain ID and fee (0 QSC).</li>
+<li><b>Gasless via relayer:</b> withdrawals are submitted through the zero-fee QSC relayer, so your fresh recipient address can start at <b>0 QSC</b> without ever being funded from your deposit wallet.</li>
+<li><b>Anonymity-set caveat:</b> privacy grows with the number of deposits in the same denomination pool. With few deposits, timing and amounts can still link a deposit to a withdrawal.</li>
+<li><b>Unaudited:</b> the contracts, STARK verifier, relayer and browser prover have not had a third-party audit. Use small amounts only, and keep your note file safe — there is no admin or recovery.</li>
 </ul></div>
-<p class="small">Contract: <a id="lnkContract" class="mono" href="/?hub=1#explorer/address/Q9c4aB04A060A56c3CE874f79422c0305dDd139Bc674eeE6ba459E5b04D7C64D061193cb1374435bb61457987531dC801E87612b1D5f3564eefC3523519f0FbD4">Q9c4aB04…0FbD4</a> · <a href="https://github.com/techfundoffice/qsc-private-payments" target="_blank" rel="noopener">Source code</a></p>
+
+<div id="bannerV1" class="warn" role="note" hidden><b>Note Pool v1 (Legacy) — Withdrawals are NOT private.</b>
+<ul>
+<li>v1 publishes the note secrets on withdrawal, so anyone can link a v1 withdrawal to its deposit. Use <b>v2</b> above for private withdrawals.</li>
+<li><b>Unaudited.</b> Kept online so existing v1 notes can still be withdrawn.</li>
+</ul></div>
+
+<p class="small">
+  v2 Pool: <a class="mono" href="/?hub=1#explorer/address/Q49bc362E00302D8834631B138cD9941Ac419e888D8388A62f5384F88B5C349B2862D428E2c9b584adA3d784bCd560f16905006421361d1724891Ac39DD47E7BC">Q49bc362…E7BC</a> ·
+  STARK Verifier: <a class="mono" href="/?hub=1#explorer/address/QDC5dE9A059dC41771ac4d16712De9c25C75121B3fdBE124045C0137248D356df2089CB0ba6E9c02928903D6E9da3461811DA38565022125De9B87d87D0c9dF51">QDC5dE9A…9dF51</a> ·
+  v1 Pool: <a class="mono" href="/?hub=1#explorer/address/Q9c4aB04A060A56c3CE874f79422c0305dDd139Bc674eeE6ba459E5b04D7C64D061193cb1374435bb61457987531dC801E87612b1D5f3564eefC3523519f0FbD4">Q9c4aB04…0FbD4</a> ·
+  <a href="https://github.com/techfundoffice/qsc-private-payments" target="_blank" rel="noopener">Source code</a>
+</p>
 </section>
 
-<section id="stats"><h2>Pool stats</h2>
+<section id="stats"><h2>Pool stats (<span id="statsVer">v2 Private</span>)</h2>
 <div class="tablewrap"><table><thead><tr><th>Denomination</th><th>Deposits</th><th>Withdrawals</th><th>Notes unspent</th><th>Held</th></tr></thead><tbody id="statsBody"><tr><td colspan="5">Loading from mainnet…</td></tr></tbody></table></div>
 <p class="small" id="statsNote"></p></section>
 
-<section id="wallet"><h2>1. Your QSC wallet</h2>
-<p>Deposits and withdrawals are signed in the QSC Wallet below. Your keys never leave the wallet. Create or unlock a wallet there; it needs native QSC on mainnet plus a small network fee.</p>
+<section id="wallet"><h2>1. Your QSC wallet (for deposits)</h2>
+<p>Deposits are signed in the QSC Wallet below. Your keys never leave your browser. <b>For v2 private withdrawals, you do not need to unlock or use this wallet</b> — the relayer pays the withdrawal gas.</p>
 <div id="wstate" class="small">Wallet: loading…</div>
 <div class="wframe"><iframe id="walletFrame" title="QSC Wallet" src="/webwallet/?pool=1" referrerpolicy="no-referrer"></iframe></div>
 </section>
 
-<section id="deposit"><h2>2. Deposit</h2>
+<!-- ==================== V2 PRIVATE MODE ==================== -->
+<div id="paneV2">
+<section id="v2deposit"><h2>2. Deposit privately (v2)</h2>
+<p class="small">Choose a fixed denomination. Your browser creates a random Goldilocks note and computes its Poseidon2 commitment in WebAssembly. Save the downloaded note file — it is the only key to withdraw.</p>
+<label for="v2DepPool">Denomination</label>
+<select id="v2DepPool"><option value="0">1 QSC</option><option value="1">10 QSC</option><option value="2">100 QSC</option><option value="3">1,000 QSC</option></select>
+<div class="row"><button id="btnV2NewNote" class="btn" type="button">Create private note</button></div>
+<div id="v2NoteBox" hidden>
+  <h3>Your v2 private note</h3>
+  <p class="small">Commitment (goes on chain): <span id="v2NoteCommit" class="mono"></span><br>Nullifier hash (published only on withdrawal): <span id="v2NoteNullHash" class="mono"></span></p>
+  <div class="loud"><b>Save this note file now.</b> If you close this page or lose the file, nobody can recover your QSC.</div>
+  <div class="row"><button id="btnV2Download" class="btn p" type="button">Download v2 note file (.json)</button><button id="btnV2Copy" class="btn" type="button">Copy note JSON</button></div>
+  <label class="check"><input id="chkV2Saved" type="checkbox"> <span>I saved the v2 note file in a safe place.</span></label>
+  <div class="row"><button id="btnV2Deposit" class="btn p" type="button" disabled>Deposit into Note Pool v2</button></div>
+</div>
+<div id="v2DepStatus" class="status" hidden></div>
+</section>
+
+<section id="v2withdraw"><h2>3. Withdraw privately via relayer (v2)</h2>
+<p class="small">Load your v2 note file and enter <b>any fresh QSC address</b> (it can hold 0 QSC). Your browser builds the 20-level Poseidon2 Merkle path from mainnet events, generates a ~52 KB FRI-STARK proof in a background Web Worker, and submits it through the zero-fee relayer.</p>
+<label for="v2WdFile">Load v2 note file (.json)</label>
+<input id="v2WdFile" type="file" accept=".json,application/json">
+<label for="v2WdText">Or paste v2 note JSON</label>
+<textarea id="v2WdText" class="mono" rows="4" spellcheck="false" placeholder='{"version":2,"chainId":7217,"pool":0,"nullifierSecret":"0x...","secret":"0x...",...}'></textarea>
+<div id="v2WdPreview" class="small"></div>
+<label for="v2WdRecipient">Fresh recipient QSC address (can have 0 QSC balance)</label>
+<input id="v2WdRecipient" class="mono" spellcheck="false" autocomplete="off" placeholder="Q… (129 characters)">
+<div class="row">
+  <button id="btnV2Withdraw" class="btn p" type="button" disabled>Prove &amp; withdraw privately</button>
+</div>
+<div id="v2WdStatus" class="status" hidden></div>
+</section>
+</div>
+
+<!-- ==================== V1 LEGACY MODE ==================== -->
+<div id="paneV1" hidden>
+<section id="deposit"><h2>2. Deposit (v1 legacy · non-private)</h2>
 <label for="depPool">Denomination</label>
 <select id="depPool"><option value="0">1 QSC</option><option value="1">10 QSC</option><option value="2">100 QSC</option><option value="3">1,000 QSC</option></select>
-<label for="depRecipient">Recipient of the withdrawal (defaults to your wallet address)</label>
+<label for="depRecipient">Recipient of the withdrawal (fixed at deposit in v1)</label>
 <input id="depRecipient" class="mono" spellcheck="false" autocomplete="off" placeholder="Q… (129 characters)">
-<div class="row"><button id="btnNewNote" class="btn">Create note</button></div>
+<div class="row"><button id="btnNewNote" class="btn" type="button">Create v1 note</button></div>
 <div id="noteBox" hidden>
-<h3>Your note</h3>
+<h3>Your v1 note</h3>
 <p class="small">Commitment (goes on chain): <span id="noteCommit" class="mono"></span><br>Recipient: <span id="noteRec" class="mono"></span></p>
-<div class="loud"><b>⚠ Save this note now. If you lose it, the deposited QSC is lost forever.</b> Nobody, including the QSC team, can recover it. Keep a copy offline.</div>
-<div class="row"><a id="btnDownload" class="btn p" download="qsc-note.json">Download note</a><button id="btnCopyNote" class="btn">Copy note text</button></div>
-<label class="check"><input type="checkbox" id="chkSaved" disabled> <span id="savedLbl">I downloaded the note and stored it safely. (Download it first.)</span></label>
-<div class="row"><button id="btnDeposit" class="btn p" disabled>Deposit with wallet</button></div>
+<div class="loud"><b>Save this note now.</b> Losing the note loses the deposit.</div>
+<div class="row"><button id="btnDownload" class="btn p" type="button">Download note file (.json)</button><button id="btnCopy" class="btn" type="button">Copy note JSON</button></div>
+<label class="check"><input id="chkSaved" type="checkbox"> <span>I saved the note file in a safe place.</span></label>
+<div class="row"><button id="btnDeposit" class="btn p" type="button" disabled>Deposit into v1 pool</button></div>
 </div>
 <div id="depStatus" class="status" hidden></div>
 </section>
 
-<section id="withdraw"><h2>3. Withdraw</h2>
-<p>Paste the note text or upload the note file. The page rebuilds the Merkle proof from the public deposit history, checks it against the contract, and asks your wallet to sign the withdrawal. The payout goes to the recipient in the note, which can be any address.</p>
-<label for="wdFile">Note file</label>
-<input type="file" id="wdFile" accept=".json,.txt,application/json,text/plain">
-<label for="wdText">Or paste the note</label>
-<textarea id="wdText" class="mono" rows="6" spellcheck="false" placeholder='{"type":"qsc-note-pool-note", …}'></textarea>
-<div class="row"><button id="btnCheckNote" class="btn">Check note</button><button id="btnWithdraw" class="btn p" disabled>Withdraw with wallet</button></div>
+<section id="withdraw"><h2>3. Withdraw (v1 legacy · non-private)</h2>
+<p>Load your v1 note file. Anyone can sign the v1 withdrawal in the wallet above; the contract always pays the recipient written into the note.</p>
+<label for="wdFile">Load v1 note file (.json)</label>
+<input id="wdFile" type="file" accept=".json,application/json">
+<label for="wdText">Or paste v1 note JSON</label>
+<textarea id="wdText" class="mono" rows="4" spellcheck="false" placeholder='{"version":1,"chainId":7217,...}'></textarea>
+<div id="wdPreview" class="small"></div>
+<div class="row"><button id="btnWithdraw" class="btn p" type="button" disabled>Withdraw from v1 pool</button></div>
 <div id="wdStatus" class="status" hidden></div>
 </section>
+</div>
 
-<section id="how"><h2>How it works, and its limits</h2>
-<ul>
-<li>A note holds two random 32-byte secrets made in your browser, plus the recipient address. The <b>commitment</b> is keccak256(nullifier secret, secret, recipient).</li>
-<li>A deposit stores the commitment as a leaf in a keccak256 Merkle tree (depth 20, up to 1,048,576 notes per denomination). The contract keeps the last 100 roots.</li>
-<li>A withdrawal sends the secrets, the leaf index and the Merkle path. The contract recomputes the commitment and the root, and marks the note's <b>nullifier</b> (keccak256("nullifier", nullifier secret)) as spent, so a note can be withdrawn only once.</li>
-<li>Because the secrets are public once a withdrawal is sent, the withdrawal is linkable to its deposit. Making withdrawals unlinkable needs a post-quantum zero-knowledge proof checked on chain. That work is underway and is not live.</li>
-<li>There is no owner, admin, pause, cap or sweep function: nobody can take pooled funds or stop withdrawals.</li>
-</ul>
-<h3>On-chain history</h3>
-<ul class="small">
-<li>Deploy: <a class="mono" href="/?hub=1#explorer/tx/0x9ee616055b3c9f0a5e49970d5055b006ab1614f24b5ec7fe7958944a2bdd08fd">0x9ee61605…dd08fd</a> (block 120,577)</li>
-</ul>
-<div id="history" class="small">Loading deposits and withdrawals…</div>
-<h3>Road to real privacy</h3>
-<p class="small">Anthropic's research note <a href="https://github.com/anthropics/crypto-notes/blob/main/notes/000012-pq-zcash/README.md" target="_blank" rel="noopener">“Exploring post-quantum cryptography through Zcash”</a> studies replacing the elliptic-curve parts of Zcash's private payments with hash- and lattice-based pieces. It is research, not a shipped system. QSC already signs every transaction with the lattice-based ML-DSA-87, but like QRL it shows every sender, recipient and amount publicly. Post-quantum private payments are the next step we are working on; this note pool is the commitment and nullifier layer of it.</p>
+<section id="guide"><h2>How private withdrawals work &amp; technical reference</h2>
+<div class="card">
+<h3>Step-by-step private payment</h3>
+<ol class="steps">
+  <li><b>Deposit (v2):</b> Unlock your wallet above, choose 1, 10, 100 or 1,000 QSC, click <em>Create private note</em>, download the <code>.json</code> note file, and confirm the deposit transaction (~1.2M gas).</li>
+  <li><b>Wait for anonymity set:</b> The longer you wait and the more other deposits enter the same denomination pool, the harder it is to correlate your withdrawal with your deposit by timing.</li>
+  <li><b>Create a fresh recipient address:</b> Create a brand-new QSC address (for example in a new wallet profile or another device) that has <b>0 QSC</b> and no prior transaction history.</li>
+  <li><b>Withdraw through the relayer:</b> Load your note file in step 3, paste the fresh recipient address, and click <em>Prove &amp; withdraw privately</em>. Your browser proves membership in WebAssembly (~1–9 s) and submits the ~52 KB proof through the relayer. The relayer verifies the proof before paying gas and sends the exact denomination to your fresh address.</li>
+</ol>
+</div>
+
+<div class="card">
+<h3>Why the relayer exists</h3>
+<p class="small">A fresh recipient address holds 0 QSC, so it cannot pay transaction gas on its own. If you sent gas to that fresh address from your original wallet, anyone watching the chain could link the two addresses. The zero-fee relayer breaks that link by paying the ~12.7M gas for <code>QSCNotePoolV2.withdraw()</code> after verifying your STARK proof off-chain (via <code>eth_estimateGas</code>) so invalid proofs never waste gas. Because the recipient address is bound into the STARK Fiat-Shamir transcript, the relayer cannot redirect your payout to another address.</p>
+<p class="small">Public relayer endpoint: <code class="mono">https://qsc-zk-relayer.webmaster-bc8.workers.dev</code> (<code>GET /status</code>, <code>POST /withdraw</code>, <code>POST /rpc</code> up to 256 KiB). The browser UI submits through same-origin <code>/rpc/mainnet</code> (also raised to 256 KiB) via the RPC bridge relayer hook.</p>
+</div>
+
+<div class="card">
+<h3>Parameters, contracts &amp; selectors</h3>
+<div class="kv">
+  <div class="small">Proof system</div><div>Transparent, hash-based FRI-STARK over Goldilocks (<code>p = 2^64 - 2^32 + 1</code>, quadratic extension <code>F_{p^2}</code>), Poseidon2 (<code>t=8, R_F=8, R_P=22</code>), Keccak256 Fiat-Shamir. Zero elliptic curves, zero trusted setup.</div>
+  <div class="small">Security</div><div>Rate 1/32 (blowup 32, domain 65,536), 36 FRI queries, 16-bit PoW grinding: <b>106-bit proven Johnson-bound FRI soundness</b>, 114-bit DEEP-ALI field soundness, 128-bit conjectured FRI soundness, depth-20 Merkle tree (1,048,576 notes/pool), 100-root history.</div>
+  <div class="small">Proof &amp; gas</div><div>Proof size ~52 KB (~53 KB). Deposit ~1.2M gas. Private withdrawal ~12.7M gas (20M block limit). Relayer fee: 0 QSC.</div>
+  <div class="small">v2 Pool (block 120,778)</div><div class="mono">Q49bc362E00302D8834631B138cD9941Ac419e888D8388A62f5384F88B5C349B2862D428E2c9b584adA3d784bCd560f16905006421361d1724891Ac39DD47E7BC</div>
+  <div class="small">STARK Verifier (120,777)</div><div class="mono">QDC5dE9A059dC41771ac4d16712De9c25C75121B3fdBE124045C0137248D356df2089CB0ba6E9c02928903D6E9da3461811DA38565022125De9B87d87D0c9dF51</div>
+  <div class="small">v1 Pool (legacy)</div><div class="mono">Q9c4aB04A060A56c3CE874f79422c0305dDd139Bc674eeE6ba459E5b04D7C64D061193cb1374435bb61457987531dC801E87612b1D5f3564eefC3523519f0FbD4</div>
+  <div class="small">v2 Selectors</div><div class="mono">deposit(uint256,bytes32) 0xc9630cb0 · withdraw(uint256,bytes32,bytes32,address,uint256,bytes) 0x880aa5b7 · isKnownRoot 0xa6f51d4a · nullifierSpent 0xbb01a470 · verifyProof 0x7b07d7c9</div>
+  <div class="small">v1 Selectors</div><div class="mono">deposit(uint256,bytes32) 0xc9630cb0 · withdraw(...) 0x81fce8fd</div>
+  <div class="small">Relayer address</div><div class="mono">Q2628723D441bd1418b9C8c56FD18ebcD8bCAb04aE1eF8fEb62bE1e0921e1908B27772ADFff1ecCb7Ea83C9bB7B1ED8977012a5e319a2AAdE9361388809C01032</div>
+  <div class="small">RPC body limit</div><div><code>/rpc/mainnet</code> accepts up to <b>256 KiB</b> (262,144 bytes) for read calls and signed/relayed transactions.</div>
+</div>
+</div>
 </section>
 </main>
-<footer><p><a href="/">QSC home</a> · <a href="/#private-payments">Note pool on the homepage</a> · <a href="/#wallet">QSC Wallet</a> · <a href="/vault">Vault</a>. Unaudited. Withdrawals are not private yet.</p></footer>
+<footer>Quantum Solution Coin mainnet (chain 7217) · Post-quantum private payments · Unaudited · No admin or recovery keys.</footer>
 </body></html>
