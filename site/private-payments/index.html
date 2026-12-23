@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Post-quantum note pool · Quantum Solution Coin</title>
+<meta name="description" content="Post-quantum note pool on QSC mainnet (chain 7217): hash-based note commitments and nullifiers for native QSC. Unaudited. Withdrawals are not private yet.">
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/private-payments/app.css">
+<script src="/private-payments/keccak.js" defer></script>
+<script src="/private-payments/app.js" defer></script>
+</head><body>
+<header class="top"><div class="in"><a class="logo" href="/">← QSC home</a><nav><a href="/#wallet">Wallet</a><a href="/vault">Vault</a><a href="/?hub=1#explorer">Explorer</a></nav></div></header>
+<main>
+<section class="hero">
+<div class="eyebrow">QSC mainnet · chain 7217</div>
+<h1>Post-quantum note pool</h1>
+<p class="lead">Deposit a fixed amount of native QSC (1, 10, 100 or 1,000 QSC) together with a secret <b>note</b> that your browser creates. Later, anyone holding the note can withdraw that amount to the recipient address written into the note. The commitments and the Merkle tree use keccak256, a hash function with no known quantum break.</p>
+<div class="warn" role="note"><b>Read this before you deposit.</b>
+<ul>
+<li><b>Withdrawals are not private yet.</b> There is no zero-knowledge proof in the contract yet (that work is underway). A withdrawal publishes the note's secrets, so anyone can link it to its deposit. Do not use this pool expecting privacy.</li>
+<li><b>Unaudited.</b> The contract, this page and the wallet have not been reviewed by an outside auditor. Use small amounts only.</li>
+<li><b>The note is the only key to the funds.</b> If you lose the note file, nobody can withdraw the deposit. There is no admin, no reset and no recovery.</li>
+<li>The withdrawal always pays the recipient fixed when the note was created.</li>
+</ul></div>
+<p class="small">Contract: <a id="lnkContract" class="mono" href="/?hub=1#explorer/address/Q9c4aB04A060A56c3CE874f79422c0305dDd139Bc674eeE6ba459E5b04D7C64D061193cb1374435bb61457987531dC801E87612b1D5f3564eefC3523519f0FbD4">Q9c4aB04…0FbD4</a> · <a href="https://github.com/techfundoffice/qsc-private-payments" target="_blank" rel="noopener">Source code</a></p>
+</section>
+
+<section id="stats"><h2>Pool stats</h2>
+<div class="tablewrap"><table><thead><tr><th>Denomination</th><th>Deposits</th><th>Withdrawals</th><th>Notes unspent</th><th>Held</th></tr></thead><tbody id="statsBody"><tr><td colspan="5">Loading from mainnet…</td></tr></tbody></table></div>
+<p class="small" id="statsNote"></p></section>
+
+<section id="wallet"><h2>1. Your QSC wallet</h2>
+<p>Deposits and withdrawals are signed in the QSC Wallet below. Your keys never leave the wallet. Create or unlock a wallet there; it needs native QSC on mainnet plus a small network fee.</p>
+<div id="wstate" class="small">Wallet: loading…</div>
+<div class="wframe"><iframe id="walletFrame" title="QSC Wallet" src="/webwallet/?pool=1" referrerpolicy="no-referrer"></iframe></div>
+</section>
+
+<section id="deposit"><h2>2. Deposit</h2>
+<label for="depPool">Denomination</label>
+<select id="depPool"><option value="0">1 QSC</option><option value="1">10 QSC</option><option value="2">100 QSC</option><option value="3">1,000 QSC</option></select>
+<label for="depRecipient">Recipient of the withdrawal (defaults to your wallet address)</label>
+<input id="depRecipient" class="mono" spellcheck="false" autocomplete="off" placeholder="Q… (129 characters)">
+<div class="row"><button id="btnNewNote" class="btn">Create note</button></div>
+<div id="noteBox" hidden>
+<h3>Your note</h3>
+<p class="small">Commitment (goes on chain): <span id="noteCommit" class="mono"></span><br>Recipient: <span id="noteRec" class="mono"></span></p>
+<div class="loud"><b>⚠ Save this note now. If you lose it, the deposited QSC is lost forever.</b> Nobody, including the QSC team, can recover it. Keep a copy offline.</div>
+<div class="row"><a id="btnDownload" class="btn p" download="qsc-note.json">Download note</a><button id="btnCopyNote" class="btn">Copy note text</button></div>
+<label class="check"><input type="checkbox" id="chkSaved" disabled> <span id="savedLbl">I downloaded the note and stored it safely. (Download it first.)</span></label>
+<div class="row"><button id="btnDeposit" class="btn p" disabled>Deposit with wallet</button></div>
+</div>
+<div id="depStatus" class="status" hidden></div>
+</section>
+
+<section id="withdraw"><h2>3. Withdraw</h2>
+<p>Paste the note text or upload the note file. The page rebuilds the Merkle proof from the public deposit history, checks it against the contract, and asks your wallet to sign the withdrawal. The payout goes to the recipient in the note, which can be any address.</p>
+<label for="wdFile">Note file</label>
+<input type="file" id="wdFile" accept=".json,.txt,application/json,text/plain">
+<label for="wdText">Or paste the note</label>
+<textarea id="wdText" class="mono" rows="6" spellcheck="false" placeholder='{"type":"qsc-note-pool-note", …}'></textarea>
+<div class="row"><button id="btnCheckNote" class="btn">Check note</button><button id="btnWithdraw" class="btn p" disabled>Withdraw with wallet</button></div>
+<div id="wdStatus" class="status" hidden></div>
+</section>
+
+<section id="how"><h2>How it works, and its limits</h2>
+<ul>
+<li>A note holds two random 32-byte secrets made in your browser, plus the recipient address. The <b>commitment</b> is keccak256(nullifier secret, secret, recipient).</li>
+<li>A deposit stores the commitment as a leaf in a keccak256 Merkle tree (depth 20, up to 1,048,576 notes per denomination). The contract keeps the last 100 roots.</li>
+<li>A withdrawal sends the secrets, the leaf index and the Merkle path. The contract recomputes the commitment and the root, and marks the note's <b>nullifier</b> (keccak256("nullifier", nullifier secret)) as spent, so a note can be withdrawn only once.</li>
+<li>Because the secrets are public once a withdrawal is sent, the withdrawal is linkable to its deposit. Making withdrawals unlinkable needs a post-quantum zero-knowledge proof checked on chain. That work is underway and is not live.</li>
+<li>There is no owner, admin, pause, cap or sweep function: nobody can take pooled funds or stop withdrawals.</li>
+</ul>
+<h3>On-chain history</h3>
+<ul class="small">
+<li>Deploy: <a class="mono" href="/?hub=1#explorer/tx/0x9ee616055b3c9f0a5e49970d5055b006ab1614f24b5ec7fe7958944a2bdd08fd">0x9ee61605…dd08fd</a> (block 120,577)</li>
+</ul>
+<div id="history" class="small">Loading deposits and withdrawals…</div>
+<h3>Road to real privacy</h3>
+<p class="small">Anthropic's research note <a href="https://github.com/anthropics/crypto-notes/blob/main/notes/000012-pq-zcash/README.md" target="_blank" rel="noopener">“Exploring post-quantum cryptography through Zcash”</a> studies replacing the elliptic-curve parts of Zcash's private payments with hash- and lattice-based pieces. It is research, not a shipped system. QSC already signs every transaction with the lattice-based ML-DSA-87, but like QRL it shows every sender, recipient and amount publicly. Post-quantum private payments are the next step we are working on; this note pool is the commitment and nullifier layer of it.</p>
+</section>
+</main>
+<footer><p><a href="/">QSC home</a> · <a href="/#private-payments">Note pool on the homepage</a> · <a href="/#wallet">QSC Wallet</a> · <a href="/vault">Vault</a>. Unaudited. Withdrawals are not private yet.</p></footer>
+</body></html>

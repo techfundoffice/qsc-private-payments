@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0
+// Test-only helper contracts for adversarial tests of QSCNotePool. Never deployed to mainnet.
+pragma hyperion >=0.3.0;
+
+interface IPool {
+    function withdraw(uint256 pool, bytes32 root, bytes32 nullifierSecret, bytes32 secret, address payable recipient, uint32 leafIndex, bytes32[20] calldata path) external;
+}
+
+/// Recipient that tries to re-enter withdraw when paid.
+contract ReenterOnPay {
+    address public pool;
+    uint256 public p;
+    bytes32 public root;
+    bytes32 public ns;
+    bytes32 public s;
+    uint32 public idx;
+    bytes32[20] public path;
+    bool public armed;
+    bool public reentryReverted;
+    string public reentryReason;
+
+    function arm(address _pool, uint256 _p, bytes32 _root, bytes32 _ns, bytes32 _s, uint32 _idx, bytes32[20] calldata _path) external {
+        pool = _pool; p = _p; root = _root; ns = _ns; s = _s; idx = _idx; path = _path; armed = true;
+    }
+
+    receive() external payable {
+        if (!armed) return;
+        armed = false;
+        try IPool(pool).withdraw(p, root, ns, s, payable(address(this)), idx, path) {
+            reentryReverted = false;
+        } catch Error(string memory reason) {
+            reentryReverted = true;
+            reentryReason = reason;
+        } catch {
+            reentryReverted = true;
+        }
+    }
+}
+
+/// Recipient that refuses payment.
+contract RejectPay {
+    receive() external payable { revert("no thanks"); }
+}

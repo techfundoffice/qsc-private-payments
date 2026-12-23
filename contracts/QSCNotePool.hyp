@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0
+// Quantum Solution Coin (QSC) — PQ Note Pool (mainnet, chain 7217).
+// Hash-based note commitments in an incremental Merkle tree (keccak256) and
+// nullifiers that stop a note being withdrawn twice.
+//
+// NOT PRIVATE: a withdrawal must publish the note's secrets (nullifier secret and
+// secret), so anyone can recompute the commitment and link the withdrawal to its
+// deposit. There is no zero-knowledge proof verifier in this contract. It shows the
+// commitment/nullifier layer only. Withdrawals always pay the recipient fixed at
+// deposit time, because the secrets become public when a withdrawal is broadcast.
+// No owner, no admin, no pause, no sweep: nobody can take pooled funds.
+// Unaudited.
+pragma hyperion >=0.3.0;
+
+contract QSCNotePool {
+    uint32 public constant LEVELS = 20;
+    uint32 public constant ROOT_HISTORY = 100;
+    uint32 public constant POOL_COUNT = 4;
+
+    uint private _locked;
+
+    // tree state per pool (denomination index 0..3: 1, 10, 100, 1000 QSC)
+    mapping(uint256 => uint32) public nextIndex;
+    mapping(uint256 => mapping(uint256 => bytes32)) public filledSubtrees;
+    mapping(uint256 => mapping(uint256 => bytes32)) public zeros;
+    mapping(uint256 => mapping(uint256 => bytes32)) public roots;      // ring buffer of recent roots
+    mapping(uint256 => uint32) public currentRootIndex;
+    mapping(uint256 => bytes32) public currentRoot;
+    mapping(uint256 => uint256) public deposits;
+    mapping(uint256 => uint256) public withdrawals;
+
+    mapping(uint256 => mapping(bytes32 => bool)) public commitments;
+    mapping(uint256 => mapping(bytes32 => bool)) public nullifierSpent;
+
+    event Deposit(uint256 indexed pool, bytes32 indexed commitment, uint32 leafIndex, uint256 timestamp);
+    event Withdrawal(uint256 indexed pool, address indexed recipient, bytes32 nullifierHash);
+
+    modifier nonReentrant() {
+        require(_locked == 0, "reentrant call");
+        _locked = 1;
+        _;
+        _locked = 0;
+    }
+
+    constructor() {
+        for (uint256 p = 0; p < POOL_COUNT; p++) {
+            bytes32 z = keccak256(abi.encodePacked(bytes32(0), bytes32(0)));
+            // zeros[0] is the empty leaf; use a domain-separated empty value
+            z = keccak256(abi.encodePacked("QSCNotePool empty leaf"));
+            for (uint32 i = 0; i < LEVELS; i++) {
+                zeros[p][i] = z;
+                filledSubtrees[p][i] = z;
+                z = hashLeftRight(z, z);
+            }
+            roots[p][0] = z;
+            currentRoot[p] = z;
+        }
+    }
+
+    receive() external payable {
+        revert("use deposit()");
+    }
+
+    fallback() external payable {
+        revert("unknown call");
+    }
+
+    function denomination(uint256 pool) public pure returns (uint256) {
+        if (pool == 0) return 1 * 10 ** 18;
+        if (pool == 1) return 10 * 10 ** 18;
+        if (pool == 2) return 100 * 10 ** 18;
+        if (pool == 3) return 1000 * 10 ** 18;
+        revert("unknown pool");
+    }
+
+    function hashLeftRight(bytes32 l, bytes32 r) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked(l, r));
+    }
+
+    /// commitment = keccak256(nullifierSecret, secret, recipient)
+    function computeCommitment(bytes32 nullifierSecret, bytes32 secret, address recipient) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked(nullifierSecret, secret, recipient));
+    }
+
+    /// nullifierHash = keccak256("nullifier", nullifierSecret)
+    function computeNullifierHash(bytes32 nullifierSecret) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked("nullifier", nullifierSecret));
+    }
+
+    /// Deposit exactly the pool denomination with a fresh commitment.
+    function deposit(uint256 pool, bytes32 commitment) external payable nonReentrant {
+        require(pool < POOL_COUNT, "unknown pool");
+        require(msg.value == denomination(pool), "wrong denomination");
+        require(commitment != bytes32(0), "empty commitment");
+        require(!commitments[pool][commitment], "commitment already used");
+        uint32 idx = nextIndex[pool];
+        require(idx < uint32(1 << LEVELS), "pool tree full");
+        commitments[pool][commitment] = true;
+
+        uint32 cur = idx;
+        bytes32 h = commitment;
+        for (uint32 i = 0; i < LEVELS; i++) {
+            if (cur % 2 == 0) {
+                filledSubtrees[pool][i] = h;
+                h = hashLeftRight(h, zeros[pool][i]);
+            } else {
+                h = hashLeftRight(filledSubtrees[pool][i], h);
+            }
+            cur /= 2;
+        }
+        uint32 ri = (currentRootIndex[pool] + 1) % ROOT_HISTORY;
+        currentRootIndex[pool] = ri;
+        roots[pool][ri] = h;
+        currentRoot[pool] = h;
+        nextIndex[pool] = idx + 1;
+        deposits[pool] += 1;
+        emit Deposit(pool, commitment, idx, block.timestamp);
+    }
+
+    function isKnownRoot(uint256 pool, bytes32 root) public view returns (bool) {
+        if (pool >= POOL_COUNT || root == bytes32(0)) return false;
+        uint32 cur = currentRootIndex[pool];
+        uint32 i = cur;
+        do {
+            if (roots[pool][i] == root) return true;
+            if (i == 0) i = ROOT_HISTORY;
+            i--;
+        } while (i != cur);
+        return false;
+    }
+
+    /// Recompute the Merkle root from a leaf, its index and its 20 siblings.
+    function computeRoot(bytes32 leaf, uint32 leafIndex, bytes32[20] calldata path) public pure returns (bytes32) {
+        bytes32 h = leaf;
+        uint32 cur = leafIndex;
+        for (uint32 i = 0; i < LEVELS; i++) {
+            if (cur % 2 == 0) {
+                h = hashLeftRight(h, path[i]);
+            } else {
+                h = hashLeftRight(path[i], h);
+            }
+            cur /= 2;
+        }
+        return h;
+    }
+
+    /// Withdraw the pool denomination to the recipient bound in the note.
+    /// Publishes the note secrets: this withdrawal is linkable to its deposit.
+    /// Anyone may submit it (the recipient is fixed), e.g. if the owner lost their key.
+    function withdraw(
+        uint256 pool,
+        bytes32 root,
+        bytes32 nullifierSecret,
+        bytes32 secret,
+        address payable recipient,
+        uint32 leafIndex,
+        bytes32[20] calldata path
+    ) external nonReentrant {
+        require(pool < POOL_COUNT, "unknown pool");
+        require(recipient != address(0), "recipient zero");
+        require(isKnownRoot(pool, root), "unknown root");
+
+        bytes32 commitment = computeCommitment(nullifierSecret, secret, recipient);
+        require(commitments[pool][commitment], "note not found");
+        require(leafIndex < nextIndex[pool], "leaf index out of range");
+        require(computeRoot(commitment, leafIndex, path) == root, "invalid merkle proof");
+        bytes32 nh = computeNullifierHash(nullifierSecret);
+        require(!nullifierSpent[pool][nh], "note already withdrawn");
+
+        nullifierSpent[pool][nh] = true;
+        withdrawals[pool] += 1;
+
+        (bool ok1, ) = recipient.call{value: denomination(pool)}("");
+        require(ok1, "payment to recipient failed");
+        emit Withdrawal(pool, recipient, nh);
+    }
+
+    /// QSC held for one pool that has not been withdrawn yet.
+    function poolBalance(uint256 pool) external view returns (uint256) {
+        return (deposits[pool] - withdrawals[pool]) * denomination(pool);
+    }
+}

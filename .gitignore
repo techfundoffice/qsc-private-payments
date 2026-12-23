@@ -1,0 +1,9 @@
+notes/
+note-*.json
+*.keyfile
+*.pass
+*.mnemonic*
+.profile-*
+deploy/poolcli
+node_modules/
+*.png
