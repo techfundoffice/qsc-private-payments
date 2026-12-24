@@ -1,0 +1,31 @@
+{
+ "name": "QSC Wallet — Quantum Solution Coin",
+ "short_name": "QSC Wallet",
+ "description": "Phone-friendly browser wallet for Quantum Solution Coin mainnet (chain 7217). Unaudited, small amounts only.",
+ "start_url": "/webwallet/",
+ "scope": "/webwallet/",
+ "display": "standalone",
+ "orientation": "portrait",
+ "background_color": "#0b0f17",
+ "theme_color": "#0b0f17",
+ "icons": [
+  {
+   "src": "/webwallet/icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "/webwallet/icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "/webwallet/icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "maskable"
+  }
+ ]
+}

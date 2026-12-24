@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; worker-src 'self'; frame-src 'none'; base-uri 'self'; form-action 'self'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>QSC Wallet — Quantum Solution Coin</title>
+<meta name="description" content="Phone-friendly browser wallet for Quantum Solution Coin (QSC mainnet, chain 7217, ML-DSA-87). Unaudited, for small amounts.">
+<meta name="theme-color" content="#0b0f17">
+<link rel="manifest" href="/webwallet/manifest.webmanifest">
+<link rel="icon" href="/webwallet/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/webwallet/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="/webwallet/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/webwallet/">QSC Wallet</a>
+  <span class="pill warn">Unaudited · small amounts</span>
+  <span class="spacer"></span>
+  <button class="btn sm" id="btnLock" type="button" hidden>Lock</button>
+</header>
+
+<main id="app" aria-live="polite">
+  <p class="muted center" id="boot">Loading…</p>
+</main>
+
+<footer class="foot">
+  <p><a href="https://quantumsolutioncoin.com/" rel="noopener">QSC home</a> · <a href="https://quantumsolutioncoin.com/vault" rel="noopener">Vault</a> · <a href="https://quantumsolutioncoin.com/?hub=1#explorer" rel="noopener">Explorer</a> · Mainnet chain 7217</p>
+</footer>
+
+<div class="modal" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="sheet">
+    <h2 id="modalTitle">Confirm</h2>
+    <div id="modalBody"></div>
+    <div class="row end">
+      <button class="btn" id="modalCancel" type="button">Reject</button>
+      <button class="btn p" id="modalOk" type="button">Confirm &amp; sign</button>
+    </div>
+  </div>
+</div>
+
+<script src="/webwallet/qrcode.js" defer></script>
+<script src="/webwallet/app.js" defer></script>
+</body>
+</html>
