@@ -58,3 +58,16 @@ npx wrangler deploy
 ```
 
 The signer wasm is not in `public/`; a copy is kept at `qsc-wallet.wasm` for reference. To refresh it, gzip the file, base64 it, split the base64 into 700000-byte chunks and upload them to KV `qsc-wallet-assets` as `wasm.gz.b64.00`, `wasm.gz.b64.01`, ...
+
+## Binary files
+
+The repository's `.gitignore` excludes `*.png`, and the available push path only accepts text, so the two PNG icons
+and the signer wasm are committed base64-encoded under `binary-base64/`. Restore them with:
+
+```
+base64 -d binary-base64/icon-192.png.b64 > public/webwallet/icon-192.png
+base64 -d binary-base64/icon-512.png.b64 > public/webwallet/icon-512.png
+base64 -d binary-base64/qsc-wallet.wasm.gz.b64 | gunzip > qsc-wallet.wasm
+```
+
+sha256 of `qsc-wallet.wasm`: `fb521e28c4488cea35b8d49887d951ba2b875d7f018db695f4424cc43b11597b` (identical to the explorer's `/webwallet/qsc-wallet.wasm`).
