@@ -1,6 +1,25 @@
-const m = require('/workspace/quantum-coin/pq-private-payments/hypjson-v0.3.1+commit.f8af5b22.js');
 const fs = require('fs');
 const path = require('path');
+
+// Portable Hyperion JSON compiler lookup.
+// Override with HYPERION_JSON=/absolute/or/relative/path/to/hypjson-....js
+const COMPILER_NAME = 'hypjson-v0.3.1+commit.f8af5b22.js';
+function resolveCompiler() {
+  const candidates = [];
+  if (process.env.HYPERION_JSON) candidates.push(path.resolve(process.env.HYPERION_JSON));
+  candidates.push(path.resolve(__dirname, COMPILER_NAME));
+  candidates.push(path.resolve(__dirname, '..', COMPILER_NAME));
+  candidates.push(path.resolve(__dirname, '..', '..', COMPILER_NAME));
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error(
+    'Hyperion compiler not found. Set HYPERION_JSON to ' + COMPILER_NAME +
+    ' (Hyperion 0.3.1+commit.f8af5b22). Looked in: ' + candidates.join(', ')
+  );
+}
+
+const m = require(resolveCompiler());
 const compile = m.cwrap('hyperion_compile', 'string', ['string', 'number', 'number']);
 const dir = __dirname;
 const merged = { contracts: {} };
