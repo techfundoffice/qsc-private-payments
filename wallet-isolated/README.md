@@ -62,12 +62,12 @@ The signer wasm is not in `public/`; a copy is kept at `qsc-wallet.wasm` for ref
 ## Binary files
 
 The repository's `.gitignore` excludes `*.png`, and the available push path only accepts text, so the two PNG icons
-and the signer wasm are committed base64-encoded under `binary-base64/`. Restore them with:
+are committed base64-encoded under `binary-base64/`. The signer wasm is not committed; download it from the live wallet. Restore with:
 
 ```
 base64 -d binary-base64/icon-192.png.b64 > public/webwallet/icon-192.png
 base64 -d binary-base64/icon-512.png.b64 > public/webwallet/icon-512.png
-base64 -d binary-base64/qsc-wallet.wasm.gz.b64 | gunzip > qsc-wallet.wasm
+curl -s https://wallet.quantumsolutioncoin.com/webwallet/qsc-wallet.wasm > qsc-wallet.wasm
 ```
 
 sha256 of `qsc-wallet.wasm`: `fb521e28c4488cea35b8d49887d951ba2b875d7f018db695f4424cc43b11597b` (identical to the explorer's `/webwallet/qsc-wallet.wasm`).
