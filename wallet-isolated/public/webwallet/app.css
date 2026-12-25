@@ -74,3 +74,10 @@ body.home .top{position:static}
 
 /* keep the Lock button hidden until a wallet is unlocked */
 #btnLock[hidden]{display:none}
+
+/* shared QSC ecosystem top nav (qsc.dev rebrand) */
+.eco{display:flex;flex-wrap:wrap;align-items:center;gap:2px 4px;padding:6px 12px;background:#080c13;border-bottom:1px solid var(--line);font-size:13px;max-width:100%}
+.eco a{display:inline-block;padding:4px 10px;border-radius:999px;color:var(--muted);text-decoration:none;white-space:nowrap}
+.eco a:hover{color:var(--fg)}
+.eco a[aria-current="page"]{background:#162033;color:var(--fg);font-weight:600}
+.eco .eco-brand{padding-left:2px;font-size:11px;font-weight:700;letter-spacing:.12em;color:var(--muted)}
